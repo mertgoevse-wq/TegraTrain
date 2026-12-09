@@ -1765,6 +1765,37 @@ class Studio {
         canvas.text(68, 432, std::string(tr("Latest ", "Aktuell ")) + number(history.back()), 2,
                     accent);
         canvas.text(400, 432, "Min " + number(low) + "  /  Max " + number(high), 2, secondary);
+        if (preferences_.show_validation && history.size() > 1) {
+            const auto window = static_cast<std::uint64_t>(history.size() - 1);
+            const auto current = training_step();
+            const auto origin = current >= window ? current - window : 0;
+            auto plot = [this, canvas, low, range, origin, window](std::uint64_t step,
+                                                                   float loss) mutable {
+                if (step < origin || loss < 0) {
+                    return std::make_pair(-1, -1);
+                }
+                const auto clamped = std::min(loss, range + low);
+                const int px = 68 + static_cast<int>(684 * (step - origin) / std::max<std::uint64_t>(window, 1));
+                const int py = 404 - static_cast<int>(
+                                          180 * (clamped - low) / range);
+                return std::make_pair(std::min(std::max(px, 68), 752), std::min(std::max(py, 225), 404));
+            };
+            const auto& validation = session().validation_history;
+            for (std::size_t i = 0; i < validation.size(); ++i) {
+                const auto point = plot(validation[i].first, validation[i].second);
+                if (point.first < 0) {
+                    continue;
+                }
+                canvas.fill({point.first - 2, point.second - 2, 5, 5}, secondary);
+                if (i != 0) {
+                    const auto previous = plot(validation[i - 1].first, validation[i - 1].second);
+                    if (previous.first >= 0) {
+                        canvas.line(previous.first, previous.second, point.first, point.second,
+                                    secondary);
+                    }
+                }
+            }
+        }
     }
 
     static void render_stat(const Canvas& canvas, int y, const char* label,
