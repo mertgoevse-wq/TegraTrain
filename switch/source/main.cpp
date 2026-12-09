@@ -117,6 +117,18 @@ void ensure_storage() {
     (void)mkdir(kExportDir, 0777);
 }
 
+void log_training_error(std::string_view message) {
+    (void)mkdir(kHome, 0777);
+    (void)mkdir("sdmc:/switch/SwitchTrainNX/logs", 0777);
+    std::ofstream log("sdmc:/switch/SwitchTrainNX/logs/training.log", std::ios::binary | std::ios::app);
+    const std::time_t now = std::time(nullptr);
+    char stamp[32]{};
+    if (std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S ", std::localtime(&now)) == 0) {
+        stamp[0] = '\0';
+    }
+    log << stamp << std::string_view(message).substr(0, 300) << '\n';
+}
+
 Data demo() {
     std::string train;
     for (int i = 0; i < 12; ++i) {
@@ -691,6 +703,7 @@ class Studio {
                           std::to_string(recent->step) + " / " +
                           (recent->loss >= 0 ? number(recent->loss) : "--");
             dialog_ = Dialog::Recovery;
+            pending_recovery_ = recent;
         }
     }
 
@@ -860,6 +873,8 @@ class Studio {
                 "Datensatz geoeffnet. Training starten oder Stand laden.");
     }
 
+    void switch_data() { show_datasets(true); }
+
     std::optional<std::string> input(const char* header, const char* initial,
                                      u32 max_length) const {
         SwkbdConfig keyboard{};
@@ -969,27 +984,37 @@ class Studio {
 
     void show_projects() {
         running_ = false;
-        modal_title_ = tr("Training projects", "Trainingsprojekte");
-        modal_text_ = tr("Current project: ", "Aktuelles Projekt: ") + project_ + "\n" +
-                      tr("New project: name, data, model and training goal.", "Neues Projekt: Name, Datensatz, Modell und Trainingsziel.") + "\n" +
-                      tr("Continue weights: choose a new corpus with a fresh optimizer.", "Gewichte fortsetzen: Neuer Datensatz und frischer Optimizer.");
+        saved_projects_.clear();
         if (auto* dir = opendir(kConfigDir)) {
-            std::vector<std::string> names;
             while (const auto* entry = readdir(dir)) {
                 const std::string_view filename(entry->d_name);
                 if (filename.size() > 8 && filename.substr(filename.size() - 8) == ".project") {
-                    names.emplace_back(filename.substr(0, filename.size() - 8));
+                    saved_projects_.emplace_back(filename.substr(0, filename.size() - 8));
                 }
             }
             closedir(dir);
-            std::sort(names.begin(), names.end());
-            if (!names.empty()) {
-                modal_text_ += "\n\n" + std::string(tr("Saved: ", "Gespeichert: "));
-                for (std::size_t i = 0; i < std::min<std::size_t>(names.size(), 12); ++i) {
-                    modal_text_ += (i == 0 ? "" : ", ") + names[i];
-                }
+        }
+        std::sort(saved_projects_.begin(), saved_projects_.end());
+        if (project_selection_ >= saved_projects_.size()) {
+            project_selection_ = saved_projects_.empty() ? 0 : saved_projects_.size() - 1;
+        }
+        modal_title_ = tr("Training projects", "Trainingsprojekte");
+        modal_text_ = tr("Current project: ", "Aktuelles Projekt: ") + project_ + "\n";
+        if (saved_projects_.empty()) {
+            modal_text_ +=
+                tr("No saved projects yet. Create one below.", "Noch keine Projekte. Unten anlegen.");
+        } else {
+            const auto first = (project_selection_ / 8) * 8;
+            for (auto index = first; index < std::min(saved_projects_.size(), first + 8); ++index) {
+                modal_text_ += index == project_selection_ ? "> " : "  ";
+                modal_text_ += saved_projects_[index] + '\n';
             }
         }
+        modal_text_ += std::string(tr("New project: name, data, model and training goal.",
+                                     "Neues Projekt: Name, Datensatz, Modell und Trainingsziel.")) +
+                       "\n" +
+                       std::string(tr("Continue weights: choose a new corpus with a fresh optimizer.",
+                                      "Gewichte fortsetzen: Neuer Datensatz und frischer Optimizer."));
         dialog_ = Dialog::Projects;
     }
 
@@ -1101,6 +1126,7 @@ class Studio {
         comparison_model_.reset();
         chat_history_.clear();
         generated_ = 0;
+        comparison_generated_ = 0;
         generation_running_ = false;
     }
 
@@ -1273,6 +1299,9 @@ class Studio {
         modal_text_ = std::string("Loss ") + number(before) + " -> " + number(after) + "  /  " +
                       sample_text(result);
         self_test_status_ = passed ? "passed" : "failed";
+        modal_text_ += "\n" +
+                       std::string(tr("[X] writes the device report, [Y] runs benchmarks.",
+                                      "[X] schreibt den Geraetebericht, [Y] startet Benchmarks."));
         dialog_ = Dialog::Diagnostics;
     }
 
@@ -1493,8 +1522,9 @@ class Studio {
                 toggle_gpu();
                 break;
             case 7:
-                german_ = !german_;
-                message("English selected", "Deutsch ausgewaehlt");
+                preferences_.german = !preferences_.german;
+                save_preferences();
+                message("Language switched", "Sprache gewechselt");
                 break;
             case 8:
                 model_details();
@@ -1506,6 +1536,204 @@ class Studio {
         } catch (const std::exception& e) {
             error("Operation failed", "Vorgang fehlgeschlagen", e);
         }
+    }
+
+    std::string_view dialog_hints() const {
+        switch (dialog_) {
+        case Dialog::Message:
+            return tr("Press [A] to close.", "[A] druecken, um zu schliessen.");
+        case Dialog::Models:
+            return tr("[A] Custom model  [X] Quick model  [Y] Position RoPE/absolute  [B] Close",
+                      "[A] Eigenes Modell  [X] Quick-Modell  [Y] Position RoPE/absolut  [B] Schliessen");
+        case Dialog::Settings:
+            return tr("[A] Training goal  [X] Expert values  [Y] Sampling  [B] Close",
+                      "[A] Trainingsziel  [X] Expertenwerte  [Y] Sampling  [B] Schliessen");
+        case Dialog::Generation:
+            return generation_running_
+                       ? tr("Generating... press [B] to cancel.", "Generiert... [B] bricht ab.")
+                       : tr("[A] Generate  [X] Generate with comparison  [Y] Chat mode  [R] Export  [B] Close",
+                            "[A] Generieren  [X] Mit Vergleich generieren  [Y] Chat-Modus  [R] Exportieren  [B] Schliessen");
+        case Dialog::Projects:
+            return tr("[Up]/[Down] choose  [A] Open  [X] New project  [Y] Continue weights  [B] Close",
+                      "[Hoch]/[Runter] waehlen  [A] Oeffnen  [X] Neues Projekt  [Y] Gewichte fortsetzen  [B] Schliessen");
+        case Dialog::Recovery:
+            return tr("[A] Resume  [B] Skip", "[A] Fortsetzen  [B] Ueberspringen");
+        case Dialog::Datasets:
+            return tr("[Up]/[Down] choose  [A] Open  [X] Advanced  [Y] Details  [B] Close",
+                      "[Hoch]/[Runter] waehlen  [A] Oeffnen  [X] Erweitert  [Y] Details  [B] Schliessen");
+        case Dialog::Diagnostics:
+            return tr("[A] Self-test  [X] Device report  [Y] Benchmarks  [B] Close",
+                      "[A] Selbsttest  [X] Geraetebericht  [Y] Benchmarks  [B] Schliessen");
+        case Dialog::Adapters:
+            return tr("[A] Default adapter  [X] Custom adapter  [B] Close",
+                      "[A] Standardadapter  [X] Eigenen Adapter  [B] Schliessen");
+        case Dialog::None:
+            return {};
+        }
+        return {};
+    }
+
+    void dialog_frame(u64 buttons, int touch_action) {
+        if (dialog_ == Dialog::Generation && generation_running_) {
+            if ((buttons & HidNpadButton_B) != 0) {
+                generation_running_ = false;
+                reset_generation();
+                message("Generation cancelled", "Generierung abgebrochen");
+                return;
+            }
+            advance_generation();
+            return;
+        }
+        if ((buttons & HidNpadButton_B) != 0) {
+            dialog_ = Dialog::None;
+            return;
+        }
+        if (dialog_ == Dialog::Datasets && !dataset_files_.empty()) {
+            if ((buttons & HidNpadButton_Up) != 0) {
+                dataset_index_ = dataset_index_ == 0 ? dataset_files_.size() - 1 : dataset_index_ - 1;
+                show_datasets(false);
+                return;
+            }
+            if ((buttons & HidNpadButton_Down) != 0) {
+                dataset_index_ = dataset_index_ + 1 == dataset_files_.size() ? 0 : dataset_index_ + 1;
+                show_datasets(false);
+                return;
+            }
+        }
+        if (dialog_ == Dialog::Projects && !saved_projects_.empty()) {
+            if ((buttons & HidNpadButton_Up) != 0) {
+                project_selection_ = project_selection_ == 0 ? saved_projects_.size() - 1 : project_selection_ - 1;
+                show_projects();
+                return;
+            }
+            if ((buttons & HidNpadButton_Down) != 0) {
+                project_selection_ = project_selection_ + 1 == saved_projects_.size() ? 0 : project_selection_ + 1;
+                show_projects();
+                return;
+            }
+        }
+        if (dialog_ == Dialog::Generation && !prompts_.empty()) {
+            if ((buttons & HidNpadButton_Up) != 0) {
+                prompt_index_ = prompt_index_ == 0 ? prompts_.size() - 1 : prompt_index_ - 1;
+                show_generation();
+                return;
+            }
+            if ((buttons & HidNpadButton_Down) != 0) {
+                prompt_index_ = prompt_index_ + 1 == prompts_.size() ? 0 : prompt_index_ + 1;
+                show_generation();
+                return;
+            }
+        }
+        const bool activate = (buttons & HidNpadButton_A) != 0 || touch_action >= 0;
+        switch (dialog_) {
+        case Dialog::Message:
+            if (activate) {
+                dialog_ = Dialog::None;
+            }
+            break;
+        case Dialog::Models:
+            if ((buttons & HidNpadButton_X) != 0) {
+                create_model(1);
+            } else if ((buttons & HidNpadButton_Y) != 0) {
+                rotary_ = !rotary_;
+                model_details();
+            } else if (activate) {
+                create_model(0);
+            }
+            break;
+        case Dialog::Settings:
+            if ((buttons & HidNpadButton_X) != 0) {
+                edit_expert();
+                show_settings();
+            } else if ((buttons & HidNpadButton_Y) != 0) {
+                edit_sampling();
+                show_settings();
+            } else if (activate) {
+                edit_goal();
+                show_settings();
+            }
+            break;
+        case Dialog::Generation:
+            if ((buttons & HidNpadButton_R) != 0) {
+                export_generation();
+            } else if ((buttons & HidNpadButton_X) != 0) {
+                start_generation(false, true, false);
+            } else if ((buttons & HidNpadButton_Y) != 0) {
+                start_generation(true, false, false);
+            } else if (activate) {
+                start_generation(false, false, false);
+            }
+            break;
+        case Dialog::Projects:
+            if ((buttons & HidNpadButton_X) != 0) {
+                begin_project(false);
+            } else if ((buttons & HidNpadButton_Y) != 0) {
+                begin_project(true);
+            } else if (activate) {
+                if (project_selection_ >= saved_projects_.size()) {
+                    throw std::runtime_error(
+                        tr("Select a saved project with Up and Down first",
+                           "Zuerst ein gespeichertes Projekt mit Hoch und Runter waehlen"));
+                }
+                const auto recent = read_recent(project_path(saved_projects_[project_selection_]));
+                if (!recent) {
+                    throw std::runtime_error("Saved project is unreadable");
+                }
+                open_project(*recent);
+            }
+            break;
+        case Dialog::Recovery:
+            if (activate && pending_recovery_) {
+                auto recent = std::exchange(pending_recovery_, std::nullopt);
+                open_project(*recent);
+            }
+            break;
+        case Dialog::Datasets:
+            if ((buttons & HidNpadButton_X) != 0) {
+                choose_dataset(true);
+            } else if ((buttons & HidNpadButton_Y) != 0) {
+                dataset_details();
+            } else if (activate) {
+                choose_dataset(false);
+            }
+            break;
+        case Dialog::Diagnostics:
+            if ((buttons & HidNpadButton_X) != 0) {
+                write_report();
+            } else if ((buttons & HidNpadButton_Y) != 0) {
+                run_benchmarks();
+            } else if (activate) {
+                self_test();
+            }
+            break;
+        case Dialog::Adapters:
+            if ((buttons & HidNpadButton_X) != 0) {
+                create_adapter(true);
+            } else if (activate) {
+                create_adapter(false);
+            }
+            break;
+        case Dialog::None:
+            break;
+        }
+    }
+
+    void write_report() {
+        running_ = false;
+        write_device_diagnostics(applet_, static_cast<bool>(gpu_), memory_total_, memory_used_,
+                                 battery_, temperature_, self_test_status_);
+        message("Diagnostics written to logs/diagnostics.txt",
+                "Diagnose in logs/diagnostics.txt gespeichert");
+    }
+
+    void run_benchmarks() {
+        running_ = false;
+        const auto summary = run_device_benchmarks(gpu_.get());
+        modal_title_ = tr("Device benchmarks", "Geraete-Benchmarks");
+        modal_text_ =
+            summary + "\n" + tr("Results are stored in benchmarks/ on the SD card.",
+                                "Ergebnisse liegen unter benchmarks/ auf der SD-Karte.");
+        dialog_ = Dialog::Diagnostics;
     }
 
     void draw_history(const Canvas& canvas) const {
@@ -1549,14 +1777,38 @@ class Studio {
     bool thermal_service_;
     bool romfs_ready_ = false;
     bool applet_ = true;
-    bool german_ = false;
     bool running_ = false;
-    bool dirty_ = false;
     bool status_error_ = false;
-    bool modal_ = false;
-    bool model_modal_ = false;
+    Dialog dialog_ = Dialog::None;
+    bool generation_running_ = false;
+    bool generation_on_adapter_ = false;
+    bool rotary_ = false;
+    bool continue_weights_ = false;
+    bool project_wizard_ = false;
+    bool wizard_goal_ = false;
     int selection_ = 0;
+    std::size_t generated_ = 0;
+    std::size_t comparison_generated_ = 0;
+    std::size_t prompt_index_ = 0;
+    std::size_t dataset_index_ = 0;
+    std::size_t project_selection_ = 0;
+    std::uint64_t generation_step_ = 0;
     Data data_ = demo();
+    Preferences preferences_;
+    std::string project_ = "default";
+    std::deque<std::string> prompts_;
+    std::vector<std::string> dataset_files_;
+    std::vector<std::string> saved_projects_;
+    std::string last_prompt_;
+    std::string comparison_label_;
+    std::string pending_project_;
+    std::string self_test_status_ = "unknown";
+    std::vector<std::uint16_t> chat_history_;
+    std::optional<st::GenerationSession> generation_;
+    std::optional<st::GenerationSession> comparison_;
+    std::unique_ptr<st::Model> comparison_model_;
+    std::optional<Recent> pending_recovery_;
+    Preferences generation_settings_;
     std::unique_ptr<st::LinearBackend> gpu_;
     std::unique_ptr<st::Model> model_;
     std::unique_ptr<st::Adapter> adapter_;
