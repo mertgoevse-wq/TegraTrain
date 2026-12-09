@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+licenses/*.txt -text whitespace=-trailing-space,-space-before-tab

@@ -1,0 +1,5 @@
+/build/
+/dist/
+/switch/build/
+/switch/SwitchTrainNX.nro
+__pycache__/
