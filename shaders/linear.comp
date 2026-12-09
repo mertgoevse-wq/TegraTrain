@@ -1,0 +1,39 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std140, binding = 0) uniform Dispatch {
+    uint rows;
+    uint columns;
+    uint inner;
+    uint transpose;
+};
+layout(std430, binding = 0) readonly buffer Left { float left[]; };
+layout(std430, binding = 1) readonly buffer Right { float right[]; };
+layout(std430, binding = 2) writeonly buffer Result { float result[]; };
+
+shared float tile_left[8][8];
+shared float tile_right[8][8];
+
+void main() {
+    uint x = gl_LocalInvocationID.x;
+    uint y = gl_LocalInvocationID.y;
+    uint row = gl_GlobalInvocationID.y;
+    uint column = gl_GlobalInvocationID.x;
+    float sum = 0.0;
+    for (uint base = 0; base < inner; base += 8) {
+        uint left_k = base + x;
+        uint right_k = base + y;
+        tile_left[y][x] = row < rows && left_k < inner
+            ? left[(transpose & 1u) != 0u ? left_k * rows + row : row * inner + left_k]
+            : 0.0;
+        tile_right[y][x] = column < columns && right_k < inner
+            ? right[(transpose & 2u) != 0u ? column * inner + right_k : right_k * columns + column]
+            : 0.0;
+        barrier();
+        for (uint k = 0; k < 8; ++k)
+            sum += tile_left[y][k] * tile_right[k][x];
+        barrier();
+    }
+    if (row < rows && column < columns)
+        result[row * columns + column] = sum;
+}
