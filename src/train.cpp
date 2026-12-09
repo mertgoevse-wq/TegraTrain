@@ -1,6 +1,8 @@
 #include "st/train.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -19,6 +21,8 @@ namespace {
 using Buffer = std::vector<float>;
 using Index = std::size_t;
 using Tokens = std::vector<std::uint16_t>;
+using Mask = std::vector<std::uint8_t>;
+using Clock = std::chrono::steady_clock;
 
 constexpr float norm_epsilon = 1E-5F;
 
@@ -77,7 +81,10 @@ struct Tape {
     Buffer residual;
     Buffer normalized;
     Buffer logits;
+    bool recompute = false;
 };
+
+enum class TapeMode { Inference, Store, Recompute };
 
 struct Adaptation {
     const float* selected;
@@ -90,11 +97,22 @@ struct Adaptation {
 };
 
 struct Projections {
-    Projections(LinearBackend* backend, const Adaptation* adapter = nullptr)
-        : backend(backend), adapter(adapter) {}
+    Projections(LinearBackend* backend, const std::vector<Adaptation>* adapters = nullptr)
+        : backend(backend), adapters(adapters) {}
+
+    const Adaptation* matching(const float* weights) const {
+        if (adapters) {
+            for (const auto& adapter : *adapters) {
+                if (adapter.selected == weights) {
+                    return &adapter;
+                }
+            }
+        }
+        return nullptr;
+    }
 
     LinearBackend* backend;
-    const Adaptation* adapter;
+    const std::vector<Adaptation>* adapters;
 };
 
 struct Matrix {
@@ -125,9 +143,8 @@ Matrix adapter_matrix(const Config& c, const AdapterConfig& a, const Layout& lay
     throw std::invalid_argument("invalid LoRA target");
 }
 
-Matrix validated_matrix(const Config& c, const AdapterConfig& a) {
-    Model::parameter_count(c);
-    const Matrix selected = adapter_matrix(c, a, Layout(c));
+Matrix validated_matrix(const Config& c, const AdapterConfig& a, const Layout& layout) {
+    const Matrix selected = adapter_matrix(c, a, layout);
     if (a.rank < 1 || a.rank > 64 || a.rank > selected.input || a.rank > selected.output ||
         !(std::isfinite(a.alpha) && a.alpha > 0)) {
         throw std::invalid_argument("invalid LoRA rank or alpha");
@@ -135,16 +152,42 @@ Matrix validated_matrix(const Config& c, const AdapterConfig& a) {
     return selected;
 }
 
-Adaptation make_adaptation(const Matrix& matrix, const AdapterConfig& config, const Buffer& base,
-                           const Buffer& weights, Buffer* gradient = nullptr) {
-    const Index a_size = matrix.input * config.rank;
-    return {base.data() + matrix.offset,
-            weights.data(),
-            weights.data() + a_size,
-            gradient ? gradient->data() : nullptr,
-            gradient ? gradient->data() + a_size : nullptr,
-            config.rank,
-            config.alpha / static_cast<float>(config.rank)};
+template <class Visit>
+Index visit_adapters(const Config& model, const std::vector<AdapterConfig>& adapters, Visit visit) {
+    Model::parameter_count(model);
+    if (adapters.empty() || adapters.size() > 4 * model.layers + 1) {
+        throw std::invalid_argument("invalid LoRA target count");
+    }
+    const Layout layout(model);
+    Index offset = 0;
+    std::vector<Index> selected;
+    for (const auto& adapter : adapters) {
+        const auto matrix = validated_matrix(model, adapter, layout);
+        if (std::find(selected.begin(), selected.end(), matrix.offset) != selected.end()) {
+            throw std::invalid_argument("duplicate LoRA target");
+        }
+        selected.push_back(matrix.offset);
+        visit(adapter, matrix, offset);
+        offset += adapter.rank * (matrix.input + matrix.output);
+    }
+    return offset;
+}
+
+std::vector<Adaptation> adapt_projections(const Config& model,
+                                          const std::vector<AdapterConfig>& configs,
+                                          const Buffer& base, const Buffer& weights,
+                                          Buffer* gradient = nullptr) {
+    std::vector<Adaptation> adapters;
+    adapters.reserve(configs.size());
+    visit_adapters(model, configs, [&](const auto& config, const auto& matrix, Index offset) {
+        const Index a_size = matrix.input * config.rank;
+        adapters.push_back({base.data() + matrix.offset, weights.data() + offset,
+                            weights.data() + offset + a_size,
+                            gradient ? gradient->data() + offset : nullptr,
+                            gradient ? gradient->data() + offset + a_size : nullptr, config.rank,
+                            config.alpha / static_cast<float>(config.rank)});
+    });
+    return adapters;
 }
 
 float dot(const float* a, const float* b, Index size) {
@@ -193,8 +236,7 @@ Buffer linear_base(const Buffer& x, const float* w, Index rows, Index input, Ind
 Buffer linear(const Buffer& x, const float* w, Index rows, Index input, Index output,
               Projections projections) {
     auto y = linear_base(x, w, rows, input, output, projections.backend);
-    const auto* a = projections.adapter;
-    if (a && w == a->selected) {
+    if (const auto* a = projections.matching(w)) {
         const auto low = linear_base(x, a->a, rows, input, a->rank, nullptr);
         const auto delta = linear_base(low, a->b, rows, a->rank, output, nullptr);
         add_scaled(y.data(), delta.data(), a->scale, y.size());
@@ -227,8 +269,7 @@ Buffer linear_base_backward(const Buffer& x, const float* w, const Buffer& dy, f
 Buffer linear_backward(const Buffer& x, const float* w, const Buffer& dy, float* dw, Index rows,
                        Index input, Index output, Projections projections) {
     auto dx = linear_base_backward(x, w, dy, dw, rows, input, output, projections.backend);
-    const auto* a = projections.adapter;
-    if (a && w == a->selected) {
+    if (const auto* a = projections.matching(w)) {
         const auto low = linear_base(x, a->a, rows, input, a->rank, nullptr);
         const auto dl = linear_base_backward(low, a->b, dy, a->db, rows, a->rank, output, nullptr);
         const auto delta = linear_base_backward(x, a->a, dl, a->da, rows, input, a->rank, nullptr);
@@ -280,6 +321,28 @@ Buffer rms_backward(const Buffer& x, const Buffer& dy, const float* weight, floa
     return dx;
 }
 
+void rotate_qk(Buffer& qkv, const Config& c, Index rows, Index start = 0, bool inverse = false) {
+    if (c.positions != PositionEncoding::Rotary) {
+        return;
+    }
+    const Index channels = c.width / c.heads;
+    for (Index i = 0; i < channels; i += 2) {
+        const auto inverse_frequency = std::pow(10000.0, -static_cast<double>(i) / channels);
+        for (Index r = 0; r < rows; ++r) {
+            const auto theta = (start + r) * inverse_frequency;
+            const float cosine = static_cast<float>(std::cos(theta));
+            const float sine = static_cast<float>(std::sin(theta)) * (inverse ? -1.0F : 1.0F);
+            for (Index h = 0; h < 2 * c.heads; ++h) {
+                auto* pair = qkv.data() + r * 3 * c.width + h * channels + i;
+                const float first = pair[0];
+                const float second = pair[1];
+                pair[0] = first * cosine - second * sine;
+                pair[1] = first * sine + second * cosine;
+            }
+        }
+    }
+}
+
 constexpr float gelu_scale = 0.79788456F;
 constexpr float gelu_cubic = 0.044715F;
 
@@ -292,9 +355,27 @@ float gelu_derivative(float x) {
     return 0.5F * (1.0F + t + x * (1.0F - t * t) * gelu_scale * (1.0F + 3 * gelu_cubic * x * x));
 }
 
+void attention_row(const float* query, const float* keys, const float* values, Index stride,
+                   float* p, float* output, Index rows, Index channels) {
+    const float scale = 1.0F / std::sqrt(static_cast<float>(channels));
+    float peak = -std::numeric_limits<float>::infinity();
+    for (Index s = 0; s < rows; ++s) {
+        p[s] = dot(query, keys + s * stride, channels) * scale;
+        peak = std::max(peak, p[s]);
+    }
+    float total = 0;
+    for (Index s = 0; s < rows; ++s) {
+        p[s] = std::exp(p[s] - peak);
+        total += p[s];
+    }
+    for (Index s = 0; s < rows; ++s) {
+        p[s] /= total;
+        add_scaled(output, values + s * stride, p[s], channels);
+    }
+}
+
 Buffer attend(const Buffer& qkv, Buffer& probabilities, Index rows, Index width, Index heads) {
     const Index channels = width / heads;
-    const float scale = 1.0F / std::sqrt(static_cast<float>(channels));
     probabilities.resize(heads * rows * rows);
     Buffer y(rows * width);
     for (Index h = 0; h < heads; ++h) {
@@ -302,22 +383,8 @@ Buffer attend(const Buffer& qkv, Buffer& probabilities, Index rows, Index width,
         for (Index r = 0; r < rows; ++r) {
             const auto* query = qkv.data() + r * 3 * width + offset;
             auto* p = probabilities.data() + (h * rows + r) * rows;
-            float peak = -std::numeric_limits<float>::infinity();
-            for (Index s = 0; s <= r; ++s) {
-                const auto* key = qkv.data() + s * 3 * width + width + offset;
-                p[s] = dot(query, key, channels) * scale;
-                peak = std::max(peak, p[s]);
-            }
-            float total = 0;
-            for (Index s = 0; s <= r; ++s) {
-                p[s] = std::exp(p[s] - peak);
-                total += p[s];
-            }
-            for (Index s = 0; s <= r; ++s) {
-                p[s] /= total;
-                const auto* value = qkv.data() + s * 3 * width + 2 * width + offset;
-                add_scaled(y.data() + r * width + offset, value, p[s], channels);
-            }
+            attention_row(query, qkv.data() + width + offset, qkv.data() + 2 * width + offset,
+                          3 * width, p, y.data() + r * width + offset, r + 1, channels);
         }
     }
     return y;
@@ -353,33 +420,71 @@ Buffer attend_backward(const LayerCache& cache, const Buffer& dy, Index rows, In
     return dx;
 }
 
+void embed_token(float* dest, const Config& c, const Layout& layout, const float* weights,
+                 std::uint16_t token, Index position) {
+    std::copy_n(weights + layout.tokens + token * c.width, c.width, dest);
+    if (c.positions == PositionEncoding::Absolute) {
+        add_scaled(dest, weights + layout.positions + position * c.width, 1, c.width);
+    }
+}
+
+Buffer finish_layer(const Config& c, const Layer& layer, const float* w, Index rows,
+                    Projections backend, LayerCache& cache) {
+    const Index d = c.width;
+    cache.residual = linear(cache.attention, w + layer.project, rows, d, d, backend);
+    add_scaled(cache.residual.data(), cache.input.data(), 1, cache.input.size());
+    cache.norm2 = rms_norm(cache.residual, w + layer.norm2, rows, d);
+    cache.expanded = linear(cache.norm2, w + layer.up, rows, d, c.hidden, backend);
+    cache.activated.resize(cache.expanded.size());
+    std::transform(cache.expanded.begin(), cache.expanded.end(), cache.activated.begin(), gelu);
+    auto x = linear(cache.activated, w + layer.down, rows, c.hidden, d, backend);
+    add_scaled(x.data(), cache.residual.data(), 1, x.size());
+    return x;
+}
+
+Buffer run_layer(const Config& c, const Layer& layer, const float* w, Index rows,
+                 Projections backend, LayerCache& cache) {
+    const Index d = c.width;
+    cache.norm1 = rms_norm(cache.input, w + layer.norm1, rows, d);
+    cache.qkv = linear(cache.norm1, w + layer.qkv, rows, d, 3 * d, backend);
+    rotate_qk(cache.qkv, c, rows);
+    cache.attention = attend(cache.qkv, cache.probabilities, rows, d, c.heads);
+    return finish_layer(c, layer, w, rows, backend, cache);
+}
+
 Tape run_forward(const Config& c, const Layout& layout, const Buffer& parameter, const Tokens& ids,
-                 Index rows, Projections backend) {
+                 Index rows, Projections backend, TapeMode mode = TapeMode::Inference,
+                 std::vector<Buffer>* kv = nullptr) {
     const Index d = c.width;
     const auto* w = parameter.data();
     Tape tape;
     Buffer x(rows * d);
     for (Index r = 0; r < rows; ++r) {
-        const auto* embedding = w + layout.tokens + ids[r] * d;
-        const auto* position = w + layout.positions + r * d;
-        std::transform(embedding, embedding + d, position, x.data() + r * d, std::plus<float>{});
+        embed_token(x.data() + r * d, c, layout, w, ids[r], r);
     }
-    tape.layers.reserve(c.layers);
-    for (const auto& layer : layout.layers) {
+    tape.recompute = mode == TapeMode::Recompute;
+    if (mode != TapeMode::Inference) {
+        tape.layers.resize(c.layers);
+    }
+    if (kv) {
+        kv->resize(c.layers);
+    }
+    for (Index i = 0; i < layout.layers.size(); ++i) {
         LayerCache cache;
         cache.input = std::move(x);
-        cache.norm1 = rms_norm(cache.input, w + layer.norm1, rows, d);
-        cache.qkv = linear(cache.norm1, w + layer.qkv, rows, d, 3 * d, backend);
-        cache.attention = attend(cache.qkv, cache.probabilities, rows, d, c.heads);
-        cache.residual = linear(cache.attention, w + layer.project, rows, d, d, backend);
-        add_scaled(cache.residual.data(), cache.input.data(), 1, cache.input.size());
-        cache.norm2 = rms_norm(cache.residual, w + layer.norm2, rows, d);
-        cache.expanded = linear(cache.norm2, w + layer.up, rows, d, c.hidden, backend);
-        cache.activated.resize(cache.expanded.size());
-        std::transform(cache.expanded.begin(), cache.expanded.end(), cache.activated.begin(), gelu);
-        x = linear(cache.activated, w + layer.down, rows, c.hidden, d, backend);
-        add_scaled(x.data(), cache.residual.data(), 1, x.size());
-        tape.layers.push_back(std::move(cache));
+        x = run_layer(c, layout.layers[i], w, rows, backend, cache);
+        if (kv) {
+            auto& target = (*kv)[i];
+            target.resize(c.context * (2 * d));
+            for (Index r = 0; r < rows; ++r) {
+                std::copy_n(cache.qkv.data() + r * 3 * d + d, 2 * d, target.data() + r * 2 * d);
+            }
+        }
+        if (mode == TapeMode::Store) {
+            tape.layers[i] = std::move(cache);
+        } else if (tape.recompute) {
+            tape.layers[i].input = std::move(cache.input);
+        }
     }
     tape.residual = std::move(x);
     tape.normalized = rms_norm(tape.residual, w + layout.norm, rows, d);
@@ -387,12 +492,20 @@ Tape run_forward(const Config& c, const Layout& layout, const Buffer& parameter,
     return tape;
 }
 
-float cross_entropy(Buffer& logits, const Tokens& ids, Index vocab, bool backward) {
+float cross_entropy(Buffer& logits, const Tokens& ids, Index vocab, bool backward,
+                    const Mask* mask = nullptr, Index supervised = 0) {
     const Index rows = ids.size() - 1;
+    const Index samples = supervised == 0 ? rows : supervised;
     double loss = 0;
-    const float scale = 1.0F / static_cast<float>(rows);
+    const float scale = 1.0F / static_cast<float>(samples);
     for (Index r = 0; r < rows; ++r) {
         float* row = logits.data() + r * vocab;
+        if (mask && !mask->empty() && (*mask)[r] == 0) {
+            if (backward) {
+                std::fill_n(row, vocab, 0.0F);
+            }
+            continue;
+        }
         const auto target = ids[r + 1];
         const float peak = *std::max_element(row, row + vocab);
         float sum = 0;
@@ -407,28 +520,38 @@ float cross_entropy(Buffer& logits, const Tokens& ids, Index vocab, bool backwar
             row[target] -= scale;
         }
     }
-    const float result = static_cast<float>(loss / static_cast<double>(rows));
+    const float result = static_cast<float>(loss / static_cast<double>(samples));
     if (!std::isfinite(result)) {
         throw std::runtime_error("non-finite training loss");
     }
     return result;
 }
 
+double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
 void run_backward(const Config& c, const Layout& layout, const Buffer& parameter, const Tokens& ids,
-                  const Tape& tape, Buffer* gradient, Projections backend) {
+                  Tape& tape, Buffer* gradient, Projections backend, TrainingMetrics& metrics) {
     const Index rows = ids.size() - 1;
     const Index d = c.width;
     const auto* w = parameter.data();
     const auto g = [&](Index offset) { return gradient ? gradient->data() + offset : nullptr; };
     const auto dnorm = linear_backward(tape.normalized, w + layout.head, tape.logits,
                                        g(layout.head), rows, d, c.vocab, backend);
-    if (backend.adapter && backend.adapter->selected == w + layout.head) {
+    if (backend.adapters && backend.adapters->size() == 1 && backend.matching(w + layout.head)) {
         return;
     }
     auto dx = rms_backward(tape.residual, dnorm, w + layout.norm, g(layout.norm), rows, d);
     for (Index i = c.layers; i > 0; --i) {
         const auto& layer = layout.layers[i - 1];
-        const auto& cache = tape.layers[i - 1];
+        auto& cache = tape.layers[i - 1];
+        if (tape.recompute) {
+            const auto start = Clock::now();
+            (void)run_layer(c, layer, w, rows, backend, cache);
+            metrics.recompute_ms += elapsed_ms(start);
+            ++metrics.recomputed_layers;
+        }
         auto dgelu = linear_backward(cache.activated, w + layer.down, dx, g(layer.down), rows,
                                      c.hidden, d, backend);
         for (Index j = 0; j < dgelu.size(); ++j) {
@@ -440,16 +563,22 @@ void run_backward(const Config& c, const Layout& layout, const Buffer& parameter
         add_scaled(dr.data(), dx.data(), 1, dr.size());
         const auto da = linear_backward(cache.attention, w + layer.project, dr, g(layer.project),
                                         rows, d, d, backend);
-        const auto dqkv = attend_backward(cache, da, rows, d, c.heads);
+        auto dqkv = attend_backward(cache, da, rows, d, c.heads);
+        rotate_qk(dqkv, c, rows, 0, true);
         const auto dn1 = linear_backward(cache.norm1, w + layer.qkv, dqkv, g(layer.qkv), rows, d,
                                          3 * d, backend);
         dx = rms_backward(cache.input, dn1, w + layer.norm1, g(layer.norm1), rows, d);
         add_scaled(dx.data(), dr.data(), 1, dx.size());
+        if (tape.recompute) {
+            cache = {};
+        }
     }
     if (gradient) {
         for (Index r = 0; r < rows; ++r) {
             add_scaled(g(layout.tokens + ids[r] * d), dx.data() + r * d, 1, d);
-            add_scaled(g(layout.positions + r * d), dx.data() + r * d, 1, d);
+            if (c.positions == PositionEncoding::Absolute) {
+                add_scaled(g(layout.positions + r * d), dx.data() + r * d, 1, d);
+            }
         }
     }
 }
@@ -461,8 +590,21 @@ void validate_tokens(const Config& config, const Tokens& tokens, Index min, Inde
     }
 }
 
-void check_budget(const Config& config, Index budget) {
-    if (Model::required_bytes(config) > budget) {
+Index supervised_count(const Tokens& tokens, const Mask* mask) {
+    if (!mask || mask->empty()) {
+        return tokens.size() - 1;
+    }
+    const Index supervised = std::count(mask->begin(), mask->end(), 1);
+    if (mask->size() != tokens.size() - 1 || supervised == 0 ||
+        std::any_of(mask->begin(), mask->end(), [](auto value) { return value > 1; })) {
+        throw std::invalid_argument(
+            "target mask must contain one binary entry per target and at least one active target");
+    }
+    return supervised;
+}
+
+void check_budget(const Config& config, Index budget, TrainingMemory memory) {
+    if (Model::required_bytes(config, memory) > budget) {
         throw std::invalid_argument("model and training buffers exceed the memory budget");
     }
 }
@@ -551,40 +693,86 @@ std::uint16_t select_token(const float* logits, Index vocab, const Tokens& histo
     return static_cast<std::uint16_t>(ids[kept - 1]);
 }
 
-template <class NextLogits>
-Tokens generate_tokens(const Config& config, const Tokens& prompt, Index new_tokens,
-                       const GenerationOptions& options, NextLogits get_logits) {
-    constexpr Index max_tokens = 4096;
-    validate_tokens(config, prompt, 1, max_tokens);
+constexpr Index max_generation_tokens = 4096;
+
+void validate_generation(const Config& config, const Tokens& prompt,
+                         const GenerationOptions& options) {
+    validate_tokens(config, prompt, 1, max_generation_tokens);
     if (!(std::isfinite(options.temperature) && options.temperature >= 0.0F &&
           options.top_p > 0.0F && options.top_p <= 1.0F &&
           std::isfinite(options.repetition_penalty) && options.repetition_penalty >= 1.0F)) {
         throw std::invalid_argument("invalid generation settings");
     }
-    if (new_tokens > max_tokens - prompt.size()) {
+}
+
+template <class Generator>
+Tokens generate_tokens(const Generator& model, const Tokens& prompt, Index new_tokens,
+                       const GenerationOptions& options) {
+    if (prompt.size() > max_generation_tokens ||
+        new_tokens > max_generation_tokens - prompt.size()) {
         throw std::invalid_argument("generation exceeds maximum output length");
     }
-    Tokens result = prompt;
-    result.reserve(prompt.size() + new_tokens);
-    std::mt19937 rng(options.seed);
+    GenerationSession session(model, prompt, options);
     for (Index i = 0; i < new_tokens; ++i) {
-        const auto rows = std::min(result.size(), static_cast<Index>(config.context));
-        const Tokens window(result.end() - static_cast<Tokens::difference_type>(rows),
-                            result.end());
-        const auto logits = get_logits(window);
-        result.push_back(select_token(logits.data() + (rows - 1) * config.vocab, config.vocab,
-                                      result, options, rng));
+        session.next();
+    }
+    return session.tokens();
+}
+
+struct RateRange {
+    Index begin;
+    Index end;
+    float multiplier;
+};
+
+std::vector<RateRange> rate_ranges(const Config& config, const Layout& layout,
+                                   const ParameterGroups& groups) {
+    std::vector<RateRange> result;
+    Index start = 0;
+    const auto append = [&](Index end, float multiplier) {
+        if (multiplier > 0) {
+            if (!result.empty() && result.back().end == start &&
+                result.back().multiplier == multiplier) {
+                result.back().end = end;
+            } else {
+                result.push_back({start, end, multiplier});
+            }
+        }
+        start = end;
+    };
+    append(layout.positions, groups.embeddings);
+    append(layout.layers.front().norm1,
+           config.positions == PositionEncoding::Absolute ? groups.embeddings : 0.0F);
+    for (Index i = 0; i < layout.layers.size(); ++i) {
+        const auto& layer = layout.layers[i];
+        const float factor = groups.layers.empty() ? 1 : groups.layers[i];
+        const float norm_rate = factor * groups.normalization;
+        if (!std::isfinite(norm_rate)) {
+            throw std::invalid_argument("layer normalization rate multiplier overflow");
+        }
+        append(layer.qkv, norm_rate);
+        append(layer.norm2, factor);
+        append(layer.up, norm_rate);
+        append(i + 1 == layout.layers.size() ? layout.norm : layout.layers[i + 1].norm1, factor);
+    }
+    append(layout.head, groups.normalization);
+    append(layout.size, groups.output);
+    if (result.empty()) {
+        throw std::invalid_argument("at least one parameter group must be trainable");
     }
     return result;
 }
 
-void update(State& state, const Buffer& gradient, const Options& options) {
+void update(State& state, const Buffer& gradient, const Options& options,
+            const std::vector<RateRange>& rates, TrainingMetrics& metrics) {
     if (state.step == std::numeric_limits<std::uint64_t>::max()) {
         throw std::overflow_error("training step counter exhausted");
     }
     double squared_norm = 0;
-    for (const float value : gradient) {
-        squared_norm += static_cast<double>(value) * value;
+    for (const auto& rate : rates) {
+        for (Index i = rate.begin; i < rate.end; ++i) {
+            squared_norm += static_cast<double>(gradient[i]) * gradient[i];
+        }
     }
     if (!std::isfinite(squared_norm)) {
         throw std::runtime_error("non-finite gradient");
@@ -593,39 +781,253 @@ void update(State& state, const Buffer& gradient, const Options& options) {
     const float clip = options.clip_norm > 0 && norm > options.clip_norm
                            ? static_cast<float>(options.clip_norm / norm)
                            : 1.0F;
-    State next = state;
-    ++next.step;
+    metrics.gradient_norm = norm;
+    metrics.clipped = clip < 1;
+    const auto next_step = state.step + 1;
     const bool adam = options.optimizer == Optimizer::Adam || options.optimizer == Optimizer::AdamW;
-    const double correction1 = 1 - std::pow(options.beta1, static_cast<double>(next.step));
-    const double correction2 = 1 - std::pow(options.beta2, static_cast<double>(next.step));
-    for (Index i = 0; i < gradient.size(); ++i) {
+    const bool decoupled = options.optimizer == Optimizer::AdamW;
+    const double correction1 = 1 - std::pow(options.beta1, static_cast<double>(next_step));
+    const double correction2 = 1 - std::pow(options.beta2, static_cast<double>(next_step));
+    const auto candidate = [&](Index i, double learning_rate) {
         const float weight = state.weights[i];
-        const bool decoupled = options.optimizer == Optimizer::AdamW;
         const float g = clip * gradient[i] + (decoupled ? 0.0F : options.weight_decay * weight);
+        float first = state.first[i];
+        float second = state.second[i];
         double direction = g;
         if (adam) {
-            next.first[i] = options.beta1 * state.first[i] + (1 - options.beta1) * g;
-            next.second[i] = options.beta2 * state.second[i] + (1 - options.beta2) * g * g;
-            const double moment = next.first[i] / correction1;
-            const double variance = next.second[i] / correction2;
+            first = options.beta1 * first + (1 - options.beta1) * g;
+            second = options.beta2 * second + (1 - options.beta2) * g * g;
+            const double moment = first / correction1;
+            const double variance = second / correction2;
             direction = moment / (std::sqrt(variance) + options.epsilon);
         } else if (options.optimizer == Optimizer::Momentum) {
-            next.first[i] = options.beta1 * state.first[i] + g;
-            direction = next.first[i];
+            first = options.beta1 * first + g;
+            direction = first;
         }
         if (decoupled) {
             direction += options.weight_decay * weight;
         }
-        next.weights[i] = static_cast<float>(weight - options.learning_rate * direction);
-        if (!std::isfinite(next.weights[i]) || !std::isfinite(next.first[i]) ||
-            !std::isfinite(next.second[i])) {
-            throw std::runtime_error("non-finite optimizer update");
+        return std::array<float, 3>{static_cast<float>(weight - learning_rate * direction), first,
+                                    second};
+    };
+    // Validate the full update before touching the model. Recomputing each candidate avoids
+    // retaining a second model-sized allocation for an update that could fail.
+    for (const auto& rate : rates) {
+        const double lr = static_cast<double>(options.learning_rate) * rate.multiplier;
+        for (Index i = rate.begin; i < rate.end; ++i) {
+            const auto next = candidate(i, lr);
+            if (!std::all_of(next.begin(), next.end(), [](float x) { return std::isfinite(x); })) {
+                throw std::runtime_error("non-finite optimizer update");
+            }
         }
     }
-    state = std::move(next);
+    for (const auto& rate : rates) {
+        const double lr = static_cast<double>(options.learning_rate) * rate.multiplier;
+        for (Index i = rate.begin; i < rate.end; ++i) {
+            const auto next = candidate(i, lr);
+            state.weights[i] = next[0];
+            state.first[i] = next[1];
+            state.second[i] = next[2];
+        }
+    }
+    state.step = next_step;
+}
+
+template <class Compute>
+float train_sequences_impl(const Config& config, const Tokens* sequences, Index count,
+                           const Mask* masks, State& state, Buffer& gradient, Buffer& scratch,
+                           const Options& options, const std::vector<RateRange>& rates,
+                           TrainingMetrics& metrics, Compute compute) {
+    validate_options(options);
+    if (count < 1 || count > 1024) {
+        throw std::invalid_argument("batch must contain between 1 and 1024 sequences");
+    }
+    TrainingMetrics measured;
+    measured.validation_ms = metrics.validation_ms;
+    std::array<Index, 1024> targets{};
+    for (Index i = 0; i < count; ++i) {
+        validate_tokens(config, sequences[i], 2, config.context + 1);
+        targets[i] = supervised_count(sequences[i], masks ? masks + i : nullptr);
+        measured.supervised_tokens += targets[i];
+    }
+    gradient.assign(state.weights.size(), 0.0F);
+    double loss = 0;
+    for (Index i = 0; i < count; ++i) {
+        Buffer& sequence_gradient = count == 1 ? gradient : scratch;
+        if (count > 1) {
+            scratch.assign(state.weights.size(), 0.0F);
+        }
+        loss += static_cast<double>(targets[i]) * compute(sequences[i], masks ? masks + i : nullptr,
+                                                          targets[i], sequence_gradient, measured);
+        if (count > 1) {
+            const float fraction =
+                static_cast<float>(targets[i]) / static_cast<float>(measured.supervised_tokens);
+            add_scaled(gradient.data(), sequence_gradient.data(), fraction, gradient.size());
+        }
+    }
+    const auto start = Clock::now();
+    update(state, gradient, options, rates, measured);
+    measured.optimizer_ms = elapsed_ms(start);
+    metrics = measured;
+    return static_cast<float>(loss / static_cast<double>(measured.supervised_tokens));
+}
+
+float step_gradients(const Config& config, const Layout& layout, const Buffer& weights,
+                     const Tokens& tokens, const Mask* mask, Index supervised,
+                     Buffer* base_gradient, Projections projections, TrainingMemory memory,
+                     TrainingMetrics& metrics) {
+    const auto forward = Clock::now();
+    const auto mode = memory == TrainingMemory::Standard ? TapeMode::Store : TapeMode::Recompute;
+    auto tape = run_forward(config, layout, weights, tokens, tokens.size() - 1, projections, mode);
+    const auto loss = cross_entropy(tape.logits, tokens, config.vocab, true, mask, supervised);
+    metrics.forward_ms += elapsed_ms(forward);
+    const auto backward = Clock::now();
+    run_backward(config, layout, weights, tokens, tape, base_gradient, projections, metrics);
+    metrics.backward_ms += elapsed_ms(backward);
+    return loss;
+}
+
+float validation_loss(const Config& config, const Layout& layout, const Buffer& weights,
+                      const Tokens& tokens, const Mask* mask, Projections projections,
+                      TrainingMetrics& metrics) {
+    validate_tokens(config, tokens, 2, config.context + 1);
+    const Index supervised = supervised_count(tokens, mask);
+    const auto start = Clock::now();
+    auto tape = run_forward(config, layout, weights, tokens, tokens.size() - 1, projections);
+    const auto loss = cross_entropy(tape.logits, tokens, config.vocab, false, mask, supervised);
+    metrics.validation_ms = elapsed_ms(start);
+    return loss;
 }
 
 } // namespace
+
+struct GenerationSession::Impl {
+    Impl(Config config, const State& model, LinearBackend* backend, const Tokens& prompt,
+         const GenerationOptions& options, const State* adapter = nullptr,
+         std::vector<Adaptation> projections = {})
+        : config(config), layout(config), model(&model), adapter(adapter),
+          base_weights(model.weights.data()),
+          adapter_weights(adapter ? adapter->weights.data() : nullptr), base_step(model.step),
+          adapter_step(adapter ? adapter->step : 0), backend(backend),
+          projections(std::move(projections)), options(options), rng(options.seed) {
+        validate_generation(config, prompt, options);
+        history.reserve(max_generation_tokens);
+        history.assign(prompt.begin(), prompt.end());
+    }
+
+    Buffer prefill() {
+        const auto rows = std::min(history.size(), static_cast<Index>(config.context));
+        const Tokens window(history.end() - static_cast<Tokens::difference_type>(rows),
+                            history.end());
+        auto tape =
+            run_forward(config, layout, model->weights, window, rows, {backend, &projections});
+        check_logits(tape.logits);
+        cache.resize(config.layers);
+        const Index d = config.width;
+        for (Index layer = 0; layer < config.layers; ++layer) {
+            cache[layer].resize(config.context * (2 * d));
+            for (Index r = 0; r < rows; ++r) {
+                std::copy_n(tape.layers[layer].qkv.data() + r * 3 * d + d, 2 * d,
+                            cache[layer].data() + r * 2 * d);
+            }
+        }
+        length = rows;
+        return {tape.logits.end() - config.vocab, tape.logits.end()};
+    }
+
+    Buffer append() {
+        const Index d = config.width;
+        const Index channels = d / config.heads;
+        const Projections dispatch(backend, &projections);
+        Buffer x(d);
+        Buffer scratch(length + 1);
+        embed_token(x.data(), config, layout, base_weights, history.back(), length);
+        for (Index i = 0; i < layout.layers.size(); ++i) {
+            const auto& layer = layout.layers[i];
+            LayerCache row;
+            row.input = std::move(x);
+            row.norm1 = rms_norm(row.input, base_weights + layer.norm1, 1, d);
+            row.qkv = linear(row.norm1, base_weights + layer.qkv, 1, d, 3 * d, dispatch);
+            rotate_qk(row.qkv, config, 1, length);
+            auto* kv = cache[i].data();
+            std::copy_n(row.qkv.data() + d, 2 * d, kv + length * 2 * d);
+            row.attention.resize(d);
+            for (Index h = 0; h < config.heads; ++h) {
+                const Index offset = h * channels;
+                attention_row(row.qkv.data() + offset, kv + offset, kv + d + offset, 2 * d,
+                              scratch.data(), row.attention.data() + offset, length + 1, channels);
+            }
+            x = finish_layer(config, layer, base_weights, 1, dispatch, row);
+        }
+        const auto normalized = rms_norm(x, base_weights + layout.norm, 1, d);
+        auto logits = linear(normalized, base_weights + layout.head, 1, d, config.vocab, dispatch);
+        check_logits(logits);
+        ++length;
+        return logits;
+    }
+
+    std::uint16_t next() {
+        if (history.size() == max_generation_tokens) {
+            throw std::invalid_argument("generation exceeds maximum output length");
+        }
+        if (model->step != base_step || model->weights.data() != base_weights ||
+            (adapter &&
+             (adapter->step != adapter_step || adapter->weights.data() != adapter_weights))) {
+            throw std::invalid_argument("model or adapter changed during generation");
+        }
+        // A sliding-window shift changes the attention history of retained tokens.
+        // Rebuild after eviction to preserve the same logits as full-window inference.
+        const auto logits = length == 0 || length == config.context ? prefill() : append();
+        const auto token = select_token(logits.data(), config.vocab, history, options, rng);
+        history.push_back(token);
+        return token;
+    }
+
+    Config config;
+    Layout layout;
+    const State* model;
+    const State* adapter;
+    const float* base_weights;
+    const float* adapter_weights;
+    std::uint64_t base_step;
+    std::uint64_t adapter_step;
+    LinearBackend* backend;
+    std::vector<Adaptation> projections;
+    GenerationOptions options;
+    std::mt19937 rng;
+    Tokens history;
+    std::vector<Buffer> cache;
+    Index length = 0;
+};
+
+GenerationSession::GenerationSession(const Model& model, const Tokens& prompt,
+                                     const GenerationOptions& options)
+    : impl_(
+          std::make_unique<Impl>(model.config(), model.state(), model.backend_, prompt, options)) {}
+
+GenerationSession::GenerationSession(const Adapter& adapter, const Tokens& prompt,
+                                     const GenerationOptions& options)
+    : impl_(std::make_unique<Impl>(
+          adapter.base_model().config(), adapter.base_model().state(),
+          adapter.base_model().backend_, prompt, options, &adapter.state(),
+          adapt_projections(adapter.base_model().config(), adapter.configs(),
+                            adapter.base_model().state().weights, adapter.state().weights))) {}
+
+GenerationSession::~GenerationSession() = default;
+GenerationSession::GenerationSession(GenerationSession&&) noexcept = default;
+GenerationSession& GenerationSession::operator=(GenerationSession&&) noexcept = default;
+
+std::uint16_t GenerationSession::next() {
+    if (!impl_) {
+        throw std::logic_error("generation session has been moved");
+    }
+    return impl_->next();
+}
+
+const Tokens& GenerationSession::tokens() const noexcept {
+    static const Tokens empty;
+    return impl_ ? impl_->history : empty;
+}
 
 void validate_options(const Options& o) {
     if (!(std::isfinite(o.learning_rate) && o.learning_rate > 0 && std::isfinite(o.weight_decay) &&
@@ -664,6 +1066,10 @@ std::size_t Model::parameter_count(const Config& c) {
         c.hidden > 16384 || c.layers < 1 || c.layers > 32) {
         throw std::invalid_argument("invalid transformer configuration");
     }
+    if (c.positions != PositionEncoding::Absolute &&
+        (c.positions != PositionEncoding::Rotary || (c.width / c.heads) % 2 != 0)) {
+        throw std::invalid_argument("rotary position encoding requires an even head width");
+    }
     const std::uint64_t d = c.width;
     const std::uint64_t n =
         d * (2ULL * c.vocab + c.context + 1 + c.layers * (4 * d + 2ULL * c.hidden + 2));
@@ -677,12 +1083,12 @@ std::size_t Model::required_bytes(const Config& c) {
     const std::uint64_t n = parameter_count(c);
     const std::uint64_t d = c.width;
     const std::uint64_t s = c.context;
-    const std::uint64_t layer_cache = s * (8 * d + 2ULL * c.hidden + c.heads * s);
-    // Include weights and moments, gradients, transactional optimizer state, the
+    const std::uint64_t layer_cache = s * (10 * d + 2ULL * c.hidden + c.heads * s);
+    // Include weights and moments, two reusable gradient buffers, the
     // forward tape, backward scratch, per-layer allocation overhead and space for
     // bounded generation tokens.
     const std::uint64_t floats =
-        7 * n + c.layers * layer_cache + s * (16 * d + 4ULL * c.hidden + c.vocab + 1);
+        5 * n + c.layers * layer_cache + s * (16 * d + 4ULL * c.hidden + c.vocab + 1) + c.vocab;
     const std::uint64_t sampler_bytes = c.vocab * (sizeof(std::uint32_t) + sizeof(double) + 1);
     const std::uint64_t bytes = floats * sizeof(float) + sampler_bytes + 32 * 1024 + 512 * c.layers;
     if (bytes > std::numeric_limits<Index>::max()) {
@@ -713,55 +1119,57 @@ void Model::restore(State state) {
     state_ = std::move(state);
 }
 
+void Model::set_parameter_groups(ParameterGroups groups) {
+    const auto valid = [](float rate) { return std::isfinite(rate) && rate >= 0; };
+    if (!valid(groups.embeddings) || !valid(groups.normalization) || !valid(groups.output) ||
+        (!groups.layers.empty() && groups.layers.size() != config_.layers) ||
+        !std::all_of(groups.layers.begin(), groups.layers.end(), valid)) {
+        throw std::invalid_argument("invalid parameter group learning rate multipliers");
+    }
+    (void)rate_ranges(config_, Layout(config_), groups);
+    groups_ = std::move(groups);
+}
+
 float Model::train(const Tokens& tokens, const Options& options) {
-    return train_sequences(&tokens, 1, options);
+    return train_sequences(&tokens, 1, nullptr, options);
+}
+
+float Model::train(const Tokens& tokens, const Mask& mask, const Options& options) {
+    return train_sequences(&tokens, 1, &mask, options);
 }
 
 float Model::train_batch(const std::vector<Tokens>& sequences, const Options& options) {
-    return train_sequences(sequences.data(), sequences.size(), options);
+    return train_sequences(sequences.data(), sequences.size(), nullptr, options);
 }
 
-float Model::train_sequences(const Tokens* sequences, Index count, const Options& options) {
-    validate_options(options);
-    if (count < 1 || count > 1024) {
-        throw std::invalid_argument("batch must contain between 1 and 1024 sequences");
+float Model::train_batch(const std::vector<Tokens>& sequences, const std::vector<Mask>& masks,
+                         const Options& options) {
+    if (!masks.empty() && sequences.size() != masks.size()) {
+        throw std::invalid_argument("batch target mask count differs from sequence count");
     }
-    Index total_targets = 0;
-    for (Index i = 0; i < count; ++i) {
-        validate_tokens(config_, sequences[i], 2, config_.context + 1);
-        total_targets += sequences[i].size() - 1;
-    }
-    const Layout layout(config_);
-    Buffer gradient(layout.size);
-    double loss = 0;
-    {
-        Buffer scratch(count > 1 ? layout.size : 0);
-        for (Index i = 0; i < count; ++i) {
-            const auto& tokens = sequences[i];
-            const Index targets = tokens.size() - 1;
-            auto tape = run_forward(config_, layout, state_.weights, tokens, targets, backend_);
-            loss += static_cast<double>(targets) *
-                    cross_entropy(tape.logits, tokens, config_.vocab, true);
-            Buffer& sequence_gradient = count == 1 ? gradient : scratch;
-            std::fill(sequence_gradient.begin(), sequence_gradient.end(), 0.0F);
-            run_backward(config_, layout, state_.weights, tokens, tape, &sequence_gradient,
-                         backend_);
-            if (count > 1) {
-                const float fraction =
-                    static_cast<float>(targets) / static_cast<float>(total_targets);
-                add_scaled(gradient.data(), sequence_gradient.data(), fraction, gradient.size());
-            }
-        }
-    }
-    update(state_, gradient, options);
-    return static_cast<float>(loss / static_cast<double>(total_targets));
+    return train_sequences(sequences.data(), sequences.size(),
+                           masks.empty() ? nullptr : masks.data(), options);
 }
 
-float Model::loss(const Tokens& tokens) const {
-    validate_tokens(config_, tokens, 2, config_.context + 1);
+float Model::train_sequences(const Tokens* sequences, Index count, const Mask* masks,
+                             const Options& options) {
     const Layout layout(config_);
-    auto tape = run_forward(config_, layout, state_.weights, tokens, tokens.size() - 1, backend_);
-    return cross_entropy(tape.logits, tokens, config_.vocab, false);
+    const auto rates = rate_ranges(config_, layout, groups_);
+    return train_sequences_impl(config_, sequences, count, masks, state_, gradient_,
+                                sequence_gradient_, options, rates, metrics_,
+                                [&](const Tokens& tokens, const Mask* mask, Index supervised,
+                                    Buffer& grad, TrainingMetrics& metrics) {
+                                    return step_gradients(config_, layout, state_.weights, tokens,
+                                                          mask, supervised, &grad, backend_,
+                                                          metrics);
+                                });
+}
+
+float Model::loss(const Tokens& tokens) const { return loss(tokens, {}); }
+
+float Model::loss(const Tokens& tokens, const Mask& mask) const {
+    return validation_loss(config_, Layout(config_), state_.weights, tokens, &mask, backend_,
+                           metrics_);
 }
 
 std::vector<float> Model::logits(const Tokens& tokens) const {
@@ -774,24 +1182,33 @@ std::vector<float> Model::logits(const Tokens& tokens) const {
 
 Tokens Model::generate(const Tokens& prompt, Index new_tokens,
                        const GenerationOptions& options) const {
-    return generate_tokens(config_, prompt, new_tokens, options,
-                           [&](const auto& tokens) { return logits(tokens); });
+    return generate_tokens(*this, prompt, new_tokens, options);
 }
 
 std::size_t Adapter::parameter_count(const Config& model, const AdapterConfig& adapter) {
-    const auto matrix = validated_matrix(model, adapter);
-    return adapter.rank * (matrix.input + matrix.output);
+    return parameter_count(model, std::vector<AdapterConfig>{adapter});
 }
 
 std::size_t Adapter::required_bytes(const Config& model, const AdapterConfig& adapter) {
-    const auto matrix = validated_matrix(model, adapter);
-    const std::uint64_t frozen_state = Model::parameter_count(model);
-    const std::uint64_t trainable_state = adapter.rank * (matrix.input + matrix.output);
-    const std::uint64_t extra_scratch =
-        model.context * (matrix.input + matrix.output + 2 * adapter.rank);
-    const std::uint64_t full = Model::required_bytes(model);
-    const std::uint64_t bytes = full - 4 * frozen_state * sizeof(float) +
-                                (7 * trainable_state + extra_scratch) * sizeof(float);
+    return required_bytes(model, std::vector<AdapterConfig>{adapter});
+}
+
+std::size_t Adapter::parameter_count(const Config& model,
+                                     const std::vector<AdapterConfig>& adapters) {
+    return visit_adapters(model, adapters, [](const auto&, const auto&, Index) {});
+}
+
+std::size_t Adapter::required_bytes(const Config& model,
+                                    const std::vector<AdapterConfig>& adapters) {
+    std::uint64_t extra_scratch = 0;
+    const std::uint64_t trainable =
+        visit_adapters(model, adapters, [&](const auto& a, const auto& m, Index) {
+            extra_scratch = std::max<std::uint64_t>(
+                extra_scratch, model.context * (m.input + m.output + 2 * a.rank));
+        });
+    const std::uint64_t bytes = Model::required_bytes(model) +
+                                (5 * trainable + extra_scratch) * sizeof(float) +
+                                128 * adapters.size();
     if (bytes > std::numeric_limits<Index>::max()) {
         throw std::invalid_argument("LoRA memory size is not addressable");
     }
@@ -799,57 +1216,110 @@ std::size_t Adapter::required_bytes(const Config& model, const AdapterConfig& ad
 }
 
 Adapter::Adapter(const Model& base, AdapterConfig config, std::uint32_t seed, std::size_t budget)
-    : base_(&base), config_(config) {
-    if (required_bytes(base.config(), config_) > budget) {
-        throw std::invalid_argument("LoRA model and training buffers exceed the memory budget");
-    }
-    const auto matrix = adapter_matrix(base.config(), config_, Layout(base.config()));
-    const Index size = config_.rank * (matrix.input + matrix.output);
-    state_ = {Buffer(size), Buffer(size), Buffer(size), 0};
-    initialize(state_.weights.data(), matrix.input * config_.rank, matrix.input, seed);
-}
+    : Adapter(base, std::vector<AdapterConfig>{config}, nullptr, seed, budget) {}
 
 Adapter::Adapter(const Model& base, AdapterConfig config, State state, std::size_t budget)
-    : base_(&base), config_(config) {
-    if (required_bytes(base.config(), config_) > budget) {
+    : Adapter(base, std::vector<AdapterConfig>{config}, &state, 0, budget) {}
+
+Adapter::Adapter(const Model& base, std::vector<AdapterConfig> configs, State* state,
+                 std::uint32_t seed, std::size_t budget)
+    : base_(&base), configs_(std::move(configs)) {
+    if (required_bytes(base.config(), configs_) > budget) {
         throw std::invalid_argument("LoRA model and training buffers exceed the memory budget");
     }
-    restore(std::move(state));
+    if (state) {
+        restore(std::move(*state));
+        return;
+    }
+    const auto size = parameter_count(base.config(), configs_);
+    state_ = {Buffer(size), Buffer(size), Buffer(size), 0};
+    visit_adapters(base.config(), configs_, [&](const auto& a, const auto& m, Index offset) {
+        initialize(state_.weights.data() + offset, m.input * a.rank, m.input, seed);
+        ++seed;
+    });
+}
+
+Adapter Adapter::multi(const Model& base, std::vector<AdapterConfig> configs, std::uint32_t seed,
+                       std::size_t budget) {
+    return Adapter(base, std::move(configs), nullptr, seed, budget);
+}
+
+Adapter Adapter::multi(const Model& base, std::vector<AdapterConfig> configs, State state,
+                       std::size_t budget) {
+    return Adapter(base, std::move(configs), &state, 0, budget);
+}
+
+Model Adapter::merged(std::size_t budget) const {
+    const auto& config = base_->config();
+    check_budget(config, budget);
+    const auto& w = base_->state().weights;
+    State combined{w, Buffer(w.size()), Buffer(w.size()), 0};
+    visit_adapters(config, configs_,
+                   [&](const AdapterConfig& target, const Matrix& matrix, Index offset) {
+                       const auto* a = state_.weights.data() + offset;
+                       const auto* b = a + matrix.input * target.rank;
+                       const float scale = target.alpha / static_cast<float>(target.rank);
+                       for (Index i = 0; i < matrix.input; ++i) {
+                           auto* row = combined.weights.data() + matrix.offset + i * matrix.output;
+                           for (Index r = 0; r < target.rank; ++r) {
+                               add_scaled(row, b + r * matrix.output,
+                                          scale * a[i * target.rank + r], matrix.output);
+                           }
+                       }
+                   });
+    return Model(config, std::move(combined), budget);
 }
 
 void Adapter::restore(State state) {
-    validate_state(state, parameter_count(base_->config(), config_));
+    validate_state(state, parameter_count(base_->config(), configs_));
     state_ = std::move(state);
 }
 
 float Adapter::train(const Tokens& tokens, const Options& options) {
-    validate_options(options);
-    const auto& c = base_->config();
-    validate_tokens(c, tokens, 2, c.context + 1);
-    const Layout layout(c);
-    Buffer gradient(state_.weights.size());
-    float loss = 0;
-    {
-        const auto& w = base_->state().weights;
-        const auto a = make_adaptation(adapter_matrix(c, config_, layout), config_, w,
-                                       state_.weights, &gradient);
-        const Projections projections(base_->backend_, &a);
-        auto tape = run_forward(c, layout, w, tokens, tokens.size() - 1, projections);
-        loss = cross_entropy(tape.logits, tokens, c.vocab, true);
-        run_backward(c, layout, w, tokens, tape, nullptr, projections);
-    }
-    update(state_, gradient, options);
-    return loss;
+    return train_sequences(&tokens, 1, nullptr, options);
 }
 
-float Adapter::loss(const Tokens& tokens) const {
+float Adapter::train(const Tokens& tokens, const Mask& mask, const Options& options) {
+    return train_sequences(&tokens, 1, &mask, options);
+}
+
+float Adapter::train_batch(const std::vector<Tokens>& sequences, const Options& options) {
+    return train_sequences(sequences.data(), sequences.size(), nullptr, options);
+}
+
+float Adapter::train_batch(const std::vector<Tokens>& sequences, const std::vector<Mask>& masks,
+                           const Options& options) {
+    if (!masks.empty() && sequences.size() != masks.size()) {
+        throw std::invalid_argument("batch target mask count differs from sequence count");
+    }
+    return train_sequences(sequences.data(), sequences.size(),
+                           masks.empty() ? nullptr : masks.data(), options);
+}
+
+float Adapter::train_sequences(const Tokens* sequences, Index count, const Mask* masks,
+                               const Options& options) {
     const auto& c = base_->config();
-    validate_tokens(c, tokens, 2, c.context + 1);
     const Layout layout(c);
     const auto& w = base_->state().weights;
-    const auto a = make_adaptation(adapter_matrix(c, config_, layout), config_, w, state_.weights);
-    auto tape = run_forward(c, layout, w, tokens, tokens.size() - 1, {base_->backend_, &a});
-    return cross_entropy(tape.logits, tokens, c.vocab, false);
+    return train_sequences_impl(
+        c, sequences, count, masks, state_, gradient_, sequence_gradient_, options,
+        {{0, state_.weights.size(), 1}}, metrics_,
+        [&](const Tokens& tokens, const Mask* mask, Index supervised, Buffer& grad,
+            TrainingMetrics& metrics) {
+            const auto projections = adapt_projections(c, configs_, w, state_.weights, &grad);
+            return step_gradients(c, layout, w, tokens, mask, supervised, nullptr,
+                                  {base_->backend_, &projections}, metrics);
+        });
+}
+
+float Adapter::loss(const Tokens& tokens) const { return loss(tokens, {}); }
+
+float Adapter::loss(const Tokens& tokens, const Mask& mask) const {
+    const auto& config = base_->config();
+    const auto& w = base_->state().weights;
+    const auto adapters = adapt_projections(config, configs_, w, state_.weights);
+    return validation_loss(config, Layout(config), w, tokens, &mask, {base_->backend_, &adapters},
+                           metrics_);
 }
 
 std::vector<float> Adapter::logits(const Tokens& tokens) const {
@@ -857,16 +1327,15 @@ std::vector<float> Adapter::logits(const Tokens& tokens) const {
     validate_tokens(c, tokens, 1, c.context);
     const Layout layout(c);
     const auto& w = base_->state().weights;
-    const auto a = make_adaptation(adapter_matrix(c, config_, layout), config_, w, state_.weights);
-    auto tape = run_forward(c, layout, w, tokens, tokens.size(), {base_->backend_, &a});
+    const auto adapters = adapt_projections(c, configs_, w, state_.weights);
+    auto tape = run_forward(c, layout, w, tokens, tokens.size(), {base_->backend_, &adapters});
     check_logits(tape.logits);
     return std::move(tape.logits);
 }
 
 Tokens Adapter::generate(const Tokens& prompt, Index new_tokens,
                          const GenerationOptions& options) const {
-    return generate_tokens(base_->config(), prompt, new_tokens, options,
-                           [&](const auto& tokens) { return logits(tokens); });
+    return generate_tokens(*this, prompt, new_tokens, options);
 }
 
 } // namespace st

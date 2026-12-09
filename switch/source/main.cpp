@@ -1,17 +1,23 @@
 #include "canvas.hpp"
+#include "release_checks.hpp"
 #include "st/checkpoint.hpp"
+#include "st/dataset.hpp"
 #include "st/deko.hpp"
 #include "st/train.hpp"
+#include "workflow.hpp"
 
 #include <switch.h>
 #include <sys/stat.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <deque>
+#include <dirent.h>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -28,65 +34,120 @@ using Clock = std::chrono::steady_clock;
 
 constexpr char kHome[] = "sdmc:/switch/SwitchTrainNX";
 constexpr char kDataset[] = "sdmc:/switch/SwitchTrainNX/datasets/train.txt";
+constexpr char kDatasetDir[] = "sdmc:/switch/SwitchTrainNX/datasets";
 constexpr char kCheckpointDir[] = "sdmc:/switch/SwitchTrainNX/checkpoints";
 constexpr char kDemoCheckpoint[] = "sdmc:/switch/SwitchTrainNX/checkpoints/demo.stnx";
 constexpr char kUserCheckpoint[] = "sdmc:/switch/SwitchTrainNX/checkpoints/txt.stnx";
 constexpr char kDemoAdapter[] = "sdmc:/switch/SwitchTrainNX/checkpoints/demo.stna";
 constexpr char kUserAdapter[] = "sdmc:/switch/SwitchTrainNX/checkpoints/txt.stna";
-constexpr std::size_t kMaxDataset = 2 * 1024 * 1024;
+constexpr char kConfigDir[] = "sdmc:/switch/SwitchTrainNX/config";
+constexpr char kExportDir[] = "sdmc:/switch/SwitchTrainNX/exports";
+constexpr char kPreferences[] = "sdmc:/switch/SwitchTrainNX/config/studio.txt";
+constexpr char kRecentProject[] = "sdmc:/switch/SwitchTrainNX/config/recent.txt";
+constexpr char kPromptLibrary[] = "sdmc:/switch/SwitchTrainNX/config/prompts.txt";
 constexpr std::uint64_t kMiB = 1024 * 1024;
 constexpr int kMaxContext = 64;
 
 struct Data {
-    std::string train;
-    std::string validation;
-    bool imported = false;
-    std::uint64_t id = 0;
+    st::Dataset corpus;
+    std::string train_path;
+    std::string validation_path;
+    st::DatasetOptions options;
+
+    bool imported() const { return !train_path.empty(); }
+    std::uint64_t id() const { return corpus.id(); }
 };
 
 struct Session {
     st::CheckpointCursor cursor;
     st::Options options;
     std::deque<float> history;
+    std::deque<std::pair<std::uint64_t, float>> validation_history;
+    RunState run;
+    std::optional<float> saved_best;
     float throughput = NAN;
+    float step_seconds = NAN;
     bool dirty = false;
 };
 
-Data demo() {
-    Data data;
-    for (int i = 0; i < 12; ++i) {
-        data.train += "The blue train rolls at dawn. The night train returns at dusk.\n";
-        data.train += "The blue train carries letters. The night train carries lanterns.\n";
+enum class Dialog { None, Message, Models, Settings, Generation, Projects, Recovery, Datasets, Diagnostics, Adapters };
+
+std::optional<std::string> read_text_file(const std::string& path, std::size_t limit = 8192) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (!file || size < 0 || size > static_cast<std::streamoff>(limit)) {
+        return std::nullopt;
     }
-    data.validation = "The blue train rolls by the river. The night train returns to the station.\n"
-                      "The blue train carries passengers. The night train carries supplies.\n";
-    data.id = dataset_id(data.train, data.validation);
-    return data;
+    std::string text(static_cast<std::size_t>(size), '\0');
+    file.seekg(0);
+    return file.read(text.data(), size) ? std::optional(std::move(text)) : std::nullopt;
 }
 
-Data import_txt(std::size_t context) {
-    std::ifstream file(kDataset, std::ios::binary | std::ios::ate);
-    const auto size = file.tellg();
-    if (!file || size < 0 || size > static_cast<std::streamoff>(kMaxDataset)) {
-        throw std::runtime_error("TXT missing, unreadable, or larger than 2 MiB");
+void write_text_file(const std::string& path, std::string_view text) {
+    const auto temp = path + ".tmp";
+    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+    file.write(text.data(), static_cast<std::streamsize>(text.size()));
+    file.flush();
+    file.close();
+    if (!file) {
+        (void)std::remove(temp.c_str());
+        throw std::runtime_error("SD write failed");
     }
-    std::string input(static_cast<std::size_t>(size), '\0');
-    file.seekg(0);
-    if (!file.read(input.data(), size) || !valid_utf8(input) ||
-        input.find('\0') != std::string::npos) {
-        throw std::runtime_error("TXT must contain valid UTF-8 text");
+    if (std::rename(temp.c_str(), path.c_str()) == 0) {
+        return;
     }
-    auto split =
-        std::min(input.size() * 9 / 10, input.size() - std::min(input.size(), context + 1));
-    while (split > 0 && (static_cast<unsigned char>(input[split]) & 0xc0) == 0x80) {
-        --split;
+    const auto backup = path + ".prev";
+    if (errno == EEXIST || errno == ENOTEMPTY) {
+        (void)std::remove(backup.c_str());
+        if (std::rename(path.c_str(), backup.c_str()) == 0) {
+            if (std::rename(temp.c_str(), path.c_str()) == 0) {
+                return;
+            }
+            (void)std::rename(backup.c_str(), path.c_str());
+        }
     }
-    if (split <= context || input.size() - split <= context) {
-        throw std::runtime_error("TXT too short for separate training and validation windows");
+    (void)std::remove(temp.c_str());
+    throw std::runtime_error("SD rename failed");
+}
+
+void ensure_storage() {
+    (void)mkdir(kHome, 0777);
+    (void)mkdir(kCheckpointDir, 0777);
+    (void)mkdir(kConfigDir, 0777);
+    (void)mkdir(kExportDir, 0777);
+}
+
+Data demo() {
+    std::string train;
+    for (int i = 0; i < 12; ++i) {
+        train += "The blue train rolls at dawn. The night train returns at dusk.\n";
+        train += "The blue train carries letters. The night train carries lanterns.\n";
     }
-    Data data{input.substr(0, split), input.substr(split), true};
-    data.id = dataset_id(data.train, data.validation);
-    return data;
+    std::string validation = "The blue train rolls by the river. The night train returns to the station.\n"
+                             "The blue train carries passengers. The night train carries supplies.\n";
+    return {st::Dataset::from_text(std::move(train), std::move(validation)), {}, {}, {}};
+}
+
+Data open_data(std::string train_path, std::string validation_path = {},
+               st::DatasetOptions options = {}) {
+    if (train_path.empty()) {
+        return demo();
+    }
+    const auto valid = [](std::string_view path) {
+        return path.substr(0, 6) == "sdmc:/" && path.find('\n') == std::string_view::npos &&
+               path.find('\r') == std::string_view::npos && path.find("..") == std::string_view::npos;
+    };
+    if (!valid(train_path) || (!validation_path.empty() && !valid(validation_path))) {
+        throw std::runtime_error("Use full sdmc:/ dataset paths without parent segments");
+    }
+    if (options.format != st::DatasetFormat::Text) {
+        ensure_storage();
+        (void)mkdir("sdmc:/switch/SwitchTrainNX/cache", 0777);
+        options.cache_path = std::string("sdmc:/switch/SwitchTrainNX/cache/") +
+                             std::to_string(dataset_id(train_path, validation_path)) + ".tokens";
+    }
+    auto corpus = st::Dataset::open(train_path, validation_path, options);
+    return {std::move(corpus), std::move(train_path), std::move(validation_path), std::move(options)};
 }
 
 std::string number(float value, int digits = 3) {
@@ -99,14 +160,23 @@ std::string number(float value, int digits = 3) {
 }
 
 std::string sample_text(const std::vector<std::uint16_t>& tokens) {
-    std::string result;
+    std::string bytes;
     for (auto token : tokens) {
-        if (token >= 32 && token <= 126) {
-            result += static_cast<char>(token);
-        } else if (token == 9 || token == 10 || token == 13) {
-            result += ' ';
-        } else if ((token & 0xc0) != 0x80) {
+        if (token == 9 || token == 13) {
+            bytes += ' ';
+        } else {
+            bytes += token == 10 || (token >= 32 && token <= 255) ? static_cast<char>(token) : '?';
+        }
+    }
+    std::string result;
+    std::string_view remaining(bytes);
+    while (!remaining.empty()) {
+        const auto before = remaining;
+        const auto code = take_glyph(remaining);
+        if (code == U'?') {
             result += '?';
+        } else {
+            result += before.substr(0, before.size() - remaining.size());
         }
     }
     return result;
@@ -117,6 +187,19 @@ class Studio {
     Studio(bool power_service, bool thermal_service)
         : power_service_(power_service), thermal_service_(thermal_service) {
         refresh_system();
+        if (const auto text = read_text_file(kPreferences)) {
+            preferences_ = read_preferences(*text).value_or(Preferences{});
+        }
+        if (const auto text = read_text_file(kPromptLibrary)) {
+            auto source = fields(*text);
+            std::string prompt;
+            while (prompts_.size() < 5 && std::getline(source, prompt)) {
+                if (!prompt.empty() && prompt.size() <= 256 && valid_utf8(prompt)) {
+                    prompts_.push_back(std::move(prompt));
+                }
+            }
+        }
+        offer_recovery();
     }
 
     ~Studio() {
@@ -131,19 +214,14 @@ class Studio {
         if (now - last_probe_ >= std::chrono::seconds(2)) {
             refresh_system();
         }
-        if (modal_) {
-            if ((buttons & (HidNpadButton_A | HidNpadButton_B)) != 0 || touch_action >= 0) {
-                modal_ = false;
-            } else if (model_modal_) {
-                try {
-                    if ((buttons & HidNpadButton_X) != 0) {
-                        create_model(false);
-                    } else if ((buttons & HidNpadButton_Y) != 0) {
-                        create_model(true);
-                    }
-                } catch (const std::exception& e) {
-                    error("Cannot create model", "Modell kann nicht erstellt werden", e);
-                }
+        if (!preferences_.touch) {
+            touch_action = -1;
+        }
+        if (dialog_ != Dialog::None) {
+            try {
+                dialog_frame(buttons, touch_action);
+            } catch (const std::exception& e) {
+                error("Operation failed", "Vorgang fehlgeschlagen", e);
             }
             return;
         }
@@ -170,6 +248,9 @@ class Studio {
         if ((buttons & HidNpadButton_A) != 0 || touch_action >= 0) {
             run_action(selection_);
         }
+        if ((buttons & HidNpadButton_Minus) != 0 && dialog_ == Dialog::None) {
+            show_projects();
+        }
         if (running_ && appletGetFocusState() != AppletFocusState_InFocus && !applet_) {
             running_ = false;
             message("Paused when leaving the studio", "Beim Verlassen des Studios pausiert");
@@ -185,6 +266,7 @@ class Studio {
             } catch (const std::exception& e) {
                 running_ = false;
                 error("Training stopped", "Training gestoppt", e);
+                log_training_error(e.what());
             }
         }
     }
@@ -215,8 +297,8 @@ class Studio {
                     active.cursor.validation_loss
                         ? number(std::exp(*active.cursor.validation_loss), 2)
                         : "--");
-        render_stat(canvas, 286, tr("Learning rate", "Lernrate"),
-                    number(active.options.learning_rate, 4));
+        render_stat(canvas, 286, tr("LR / Batch", "Lernrate / Batch"),
+                    number(effective_learning_rate(), 4) + " / " + std::to_string(active.run.plan.batch));
         render_stat(canvas, 312, tr("Tokens / second", "Tokens / Sekunde"),
                     number(active.throughput, 1));
         render_stat(canvas, 338, tr("Backend", "Backend"),
@@ -227,17 +309,17 @@ class Studio {
         render_stat(canvas, 390, tr("Battery / SoC", "Akku / SoC"),
                     (battery_ ? std::to_string(*battery_) + "%" : "--") + std::string(" / ") +
                         (temperature_ ? std::to_string(*temperature_) + " C" : "--"));
-        render_stat(canvas, 416, tr("Dataset", "Datensatz"), data_.imported ? "train.txt" : "Demo");
+        render_stat(canvas, 416, tr("Goal / remaining", "Ziel / Restzeit"), remaining());
 
         const std::array<std::string_view, kActionCount> labels{
             running_ ? tr("Pause training", "Pausieren") : tr("Start / Resume", "Start / Weiter"),
             tr("Save checkpoint", "Stand speichern"),
             tr("Load checkpoint", "Stand laden"),
-            data_.imported ? tr("Open demo", "Demo laden") : tr("Import TXT", "TXT importieren"),
+            tr("Datasets", "Datensätze"),
             tr("Generate text", "Text generieren"),
             tr("CPU self-test", "CPU-Selbsttest"),
             gpu_ ? tr("Use CPU", "CPU verwenden") : tr("Try GPU backend", "GPU testen"),
-            tr("Deutsch", "English"),
+            tr("Settings", "Einstellungen"),
             tr("Model details", "Modelldetails"),
             adapter_ ? tr("Exit LoRA mode", "LoRA beenden") : tr("Enter LoRA", "LoRA starten")};
         for (int i = 0; i < kActionCount; ++i) {
@@ -252,26 +334,15 @@ class Studio {
         canvas.fill({44, 652, 1192, 1}, rule);
         canvas.text(
             44, 673,
-            tr("[A] Select    [B] Stop training    [+] Exit    Touch to select",
-               "[A] Waehlen    [B] Training stoppen    [+] Beenden    Antippen zum Waehlen"),
+            tr("[A] Select    [B] Stop training    [-] Projects    [+] Exit",
+               "[A] Wählen    [B] Training stoppen    [-] Projekte    [+] Beenden"),
             2, foreground);
 
-        if (modal_) {
-            canvas.box({153, 212, 974, 295}, panel, accent);
-            canvas.text(180, 238, modal_title_, 3, accent);
-            constexpr std::size_t line_width = 76;
-            const std::string_view text = modal_text_;
-            for (std::size_t offset = 0; offset < text.size() && offset < 6 * line_width;
-                 offset += line_width) {
-                canvas.text(180, 292 + static_cast<int>(offset / line_width) * 25,
-                            text.substr(offset, line_width), 2);
-            }
-            canvas.text(180, 465,
-                        model_modal_
-                            ? tr("[X] Custom model    [Y] Create Nano    [A/B] Close",
-                                 "[X] Eigenes Modell    [Y] Nano erstellen    [A/B] Schliessen")
-                            : tr("[A/B] Close", "[A/B] Schliessen"),
-                        2, secondary);
+        if (dialog_ != Dialog::None) {
+            canvas.box({115, 177, 1050, 382}, panel, accent);
+            canvas.text(141, 200, modal_title_, 3, accent);
+            draw_lines(canvas, 141, 247, modal_text_, 81, 10);
+            draw_lines(canvas, 141, 508, dialog_hints(), 81, 2);
         }
     }
 
@@ -286,7 +357,7 @@ class Studio {
     }
 
   private:
-    const char* tr(const char* en, const char* de) const { return german_ ? de : en; }
+    const char* tr(const char* en, const char* de) const { return preferences_.german ? de : en; }
 
     Session& session() { return adapter_ ? adapter_session_ : base_session_; }
     const Session& session() const { return adapter_ ? adapter_session_ : base_session_; }
@@ -309,13 +380,46 @@ class Studio {
     }
 
     std::size_t budget() const {
-        const auto cap = (applet_ ? 6 : 48) * kMiB;
-        if (!memory_total_) {
-            return static_cast<std::size_t>(cap);
+        return model_memory_budget(applet_, memory_total_, static_cast<bool>(gpu_));
+    }
+
+    std::size_t replacement_budget() const {
+        std::size_t live = model_ ? 3 * sizeof(float) * model_->state().weights.size() : 0;
+        if (adapter_) {
+            live += 3 * sizeof(float) * adapter_->state().weights.size();
         }
-        constexpr auto reserve = 32 * kMiB;
-        return static_cast<std::size_t>(
-            *memory_total_ > reserve ? std::min(cap, *memory_total_ - reserve) : 0);
+        return budget() > live ? budget() - live : 0;
+    }
+
+    float effective_learning_rate() const {
+        const auto& active = session();
+        return st::scheduled_learning_rate(active.options.learning_rate, training_step(),
+                                           active.run.plan.schedule);
+    }
+
+    std::string remaining() const {
+        const auto& active = session();
+        const auto& plan = active.run.plan;
+        if (plan.target == 0) {
+            return "--";
+        }
+        const auto progress = goal_progress(plan, training_step(), active.cursor.epoch, active.run.tokens);
+        const auto percent = std::to_string(static_cast<unsigned>(progress * 100.0)) + "%";
+        if (!std::isfinite(active.step_seconds) || !model_) {
+            return percent + " / --";
+        }
+        const auto context = model_->config().context;
+        double steps = static_cast<double>(plan.target) * (1.0 - progress);
+        if (plan.goal == Goal::Tokens) {
+            steps /= static_cast<double>(context) * plan.batch;
+        } else if (plan.goal == Goal::Epochs) {
+            const auto left = steps * static_cast<double>(data_.corpus.train_bytes() - context) -
+                              static_cast<double>(active.cursor.position);
+            steps = std::max(0.0, left) / (static_cast<double>(context) * plan.batch);
+        }
+        const auto seconds = std::ceil(steps) * active.step_seconds;
+        return percent + " / " + (seconds >= 60 ? number(static_cast<float>(seconds / 60), 0) + "m"
+                                                  : number(static_cast<float>(seconds), 0) + "s");
     }
 
     static st::Config config() {
@@ -337,7 +441,7 @@ class Studio {
             }
             model_ = std::make_unique<st::Model>(config(), 23, budget());
             model_->set_linear_backend(gpu_.get());
-            base_session_.cursor.dataset_id = data_.id;
+            base_session_.cursor.dataset_id = data_.id();
             base_session_.cursor.validation_loss = validate();
         }
         return *model_;
@@ -386,71 +490,301 @@ class Studio {
 
     float validate() const {
         const auto context = model_->config().context;
-        const auto tokens = sequence(data_.validation, 0, context);
-        return adapter_ ? adapter_->loss(tokens) : model_->loss(tokens);
+        return validate_on(*model_, data_, adapter_.get(), context);
+    }
+
+    static float validate_on(const st::Model& model, const Data& data, const st::Adapter* adapter,
+                             std::size_t context) {
+        double weighted_loss = 0;
+        std::size_t total = 0;
+        for (const auto& window : data.corpus.validation_windows(context)) {
+            const auto count = window.target_mask.empty()
+                                   ? window.tokens.size() - 1
+                                   : static_cast<std::size_t>(std::count(window.target_mask.begin(),
+                                                                          window.target_mask.end(), 1));
+            if (count == 0) {
+                continue;
+            }
+            const auto loss = adapter ? adapter->loss(window.tokens, window.target_mask)
+                                      : model.loss(window.tokens, window.target_mask);
+            weighted_loss += static_cast<double>(loss) * static_cast<double>(count);
+            total += count;
+        }
+        if (total == 0) {
+            throw std::runtime_error("Validation has no supervised targets for this context");
+        }
+        return static_cast<float>(weighted_loss / static_cast<double>(total));
     }
 
     void step() {
         auto& active = session();
         const auto context = model_->config().context;
         const auto start = Clock::now();
-        const auto tokens =
-            sequence(data_.train, static_cast<std::size_t>(active.cursor.position), context);
-        const float loss = adapter_ ? adapter_->train(tokens, active.options)
-                                    : model_->train(tokens, active.options);
-        const auto seconds = std::chrono::duration<float>(Clock::now() - start).count();
-        active.throughput = seconds > 0 ? static_cast<float>(context) / seconds : NAN;
-        active.cursor.position = next_position(static_cast<std::size_t>(active.cursor.position),
-                                               data_.train.size(), context);
-        if (active.cursor.position == 0) {
-            ++active.cursor.epoch;
+        auto cursor = active.cursor;
+        std::vector<std::vector<std::uint16_t>> sequences;
+        std::vector<std::vector<std::uint8_t>> masks;
+        sequences.reserve(active.run.plan.batch);
+        masks.reserve(active.run.plan.batch);
+        std::size_t supervised = 0;
+        for (unsigned i = 0; i < active.run.plan.batch; ++i) {
+            auto window = data_.corpus.training_window(static_cast<std::size_t>(cursor.position), context, cursor.epoch);
+            supervised += window.target_mask.empty() ? window.tokens.size() - 1 :
+                          static_cast<std::size_t>(std::count(window.target_mask.begin(), window.target_mask.end(), 1));
+            sequences.push_back(std::move(window.tokens));
+            masks.push_back(std::move(window.target_mask));
+            cursor.position = data_.corpus.next_position(static_cast<std::size_t>(cursor.position), context);
+            if (cursor.position == 0) {
+                ++cursor.epoch;
+                if (active.run.plan.goal == Goal::Epochs && active.run.plan.target == cursor.epoch) {
+                    break;
+                }
+            }
+            if (active.run.plan.goal == Goal::Tokens && active.run.plan.target != 0 &&
+                active.run.tokens + supervised >= active.run.plan.target) {
+                break;
+            }
         }
+        auto options = active.options;
+        options.learning_rate = effective_learning_rate();
+        if (supervised == 0) {
+            active.cursor = cursor;
+            return;
+        }
+        const float loss = adapter_ ? adapter_->train_batch(sequences, masks, options)
+                                    : model_->train_batch(sequences, masks, options);
+        const auto& metrics = adapter_ ? adapter_->last_training_metrics() : model_->last_training_metrics();
+        const auto seconds = std::chrono::duration<float>(Clock::now() - start).count();
+        active.throughput = seconds > 0 ? static_cast<float>(metrics.supervised_tokens) / seconds : NAN;
+        active.step_seconds = std::isfinite(active.step_seconds) ? 0.9F * active.step_seconds + 0.1F * seconds : seconds;
+        active.run.tokens += metrics.supervised_tokens;
+        active.cursor = cursor;
         active.dirty = true;
         if (active.history.size() == 100) {
             active.history.pop_front();
         }
         active.history.push_back(loss);
         const auto index = training_step();
-        if (index % 8 == 0) {
-            active.cursor.validation_loss = validate();
+        const bool at_goal = goal_reached(active.run.plan, index, active.cursor.epoch, active.run.tokens);
+        if (index % 8 == 0 || at_goal) {
+            const float validation = validate();
+            active.cursor.validation_loss = validation;
+            active.validation_history.emplace_back(index, validation);
+            while (!active.validation_history.empty() &&
+                   index - active.validation_history.front().first >= active.history.size()) {
+                active.validation_history.pop_front();
+            }
+            active.run.validation.observe(validation, active.run.plan.min_delta);
+            if (!active.saved_best || validation < *active.saved_best) {
+                try {
+                    write_checkpoint(true);
+                    active.saved_best = validation;
+                    auto metadata = output_fields();
+                    metadata << active.cursor.dataset_id << ' ' << validation;
+                    write_text_file((adapter_ ? adapter_path() : checkpoint_path()) + ".best-loss",
+                                    metadata.str());
+                } catch (const std::exception& e) {
+                    error("Best checkpoint not saved", "Bester Stand nicht gespeichert", e);
+                }
+            }
         }
-        if (index % 256 == 0) {
+        const bool early_stop = active.run.plan.patience != 0 &&
+                                active.run.validation.stale >= active.run.plan.patience;
+        if (at_goal || early_stop) {
+            running_ = false;
+            if (at_goal) {
+                message("Training goal reached. Saving the checkpoint.", "Trainingsziel erreicht. Stand wird gespeichert.");
+            } else {
+                message("Stopped: validation stopped improving. Saving.", "Validierung verbessert sich nicht mehr. Stand wird gespeichert.");
+            }
+        }
+        if (index % 256 == 0 || at_goal || early_stop) {
             autosave();
         }
     }
 
-    const char* checkpoint_path() const {
-        return data_.imported ? kUserCheckpoint : kDemoCheckpoint;
+    std::string checkpoint_path() const {
+        return project_ == "default" ? (data_.imported() ? kUserCheckpoint : kDemoCheckpoint)
+                                      : std::string(kCheckpointDir) + '/' + project_ + ".stnx";
     }
-    const char* adapter_path() const { return data_.imported ? kUserAdapter : kDemoAdapter; }
 
-    void save() {
-        (void)mkdir(kHome, 0777);
-        (void)mkdir(kCheckpointDir, 0777);
+    std::string adapter_path() const {
+        return project_ == "default" ? (data_.imported() ? kUserAdapter : kDemoAdapter)
+                                      : std::string(kCheckpointDir) + '/' + project_ + ".stna";
+    }
+
+    static std::string tagged_path(std::string path, std::string_view tag) {
+        path.insert(path.size() - 5, tag);
+        return path;
+    }
+
+    std::string project_path(std::string_view project) const {
+        return std::string(kConfigDir) + '/' + std::string(project) + ".project";
+    }
+
+    void write_recent() const {
+        auto output = output_fields();
+        const auto shape = model_->config();
+        output << "STNX-PROJECT-2 " << project_ << ' ' << data_.imported() << ' '
+               << static_cast<bool>(adapter_) << ' ' << training_step() << ' ' << shape.width << ' '
+               << shape.layers << ' ' << session().cursor.validation_loss.value_or(-1.F) << ' '
+               << std::quoted(data_.train_path) << ' ' << std::quoted(data_.validation_path) << ' '
+               << static_cast<unsigned>(data_.options.format) << ' ' << std::quoted(data_.options.text_field)
+               << ' ' << data_.options.shuffle_seed << ' ' << data_.options.deduplicate;
+        write_text_file(project_path(project_), output.str());
+        write_text_file(kRecentProject, output.str());
+    }
+
+    struct Recent {
+        std::string project;
+        bool imported = false;
+        bool adapter = false;
+        std::uint64_t step = 0;
+        unsigned width = 0;
+        unsigned layers = 0;
+        float loss = -1;
+        std::string train_path;
+        std::string validation_path;
+        st::DatasetOptions options;
+    };
+
+    static std::optional<Recent> read_recent(const std::string& path) {
+        const auto text = read_text_file(path);
+        if (!text) {
+            return std::nullopt;
+        }
+        auto source = fields(*text);
+        std::string magic;
+        Recent value;
+        if (!(source >> magic >> value.project >> value.imported >> value.adapter >> value.step >>
+              value.width >> value.layers >> value.loss) ||
+            !safe_project_name(value.project) ||
+            !std::isfinite(value.loss)) {
+            return std::nullopt;
+        }
+        if (magic == "STNX-PROJECT-2") {
+            unsigned format;
+            if (!(source >> std::quoted(value.train_path) >> std::quoted(value.validation_path) >>
+                  format >> std::quoted(value.options.text_field) >> value.options.shuffle_seed >>
+                  value.options.deduplicate) || format > 3 || value.imported == value.train_path.empty()) {
+                return std::nullopt;
+            }
+            value.options.format = static_cast<st::DatasetFormat>(format);
+        } else if (magic == "STNX-PROJECT-1" && value.imported) {
+            value.train_path = kDataset;
+        } else if (magic != "STNX-PROJECT-1") {
+            return std::nullopt;
+        }
+        if (!at_end(source)) {
+            return std::nullopt;
+        }
+        return value;
+    }
+
+    void offer_recovery() {
+        if (const auto recent = read_recent(kRecentProject)) {
+            modal_title_ = tr("Resume the last session?", "Letzte Sitzung fortsetzen?");
+            modal_text_ = recent->project + " / " + (recent->imported ? "TXT" : "Demo") +
+                          (recent->adapter ? " / LoRA" : " / FP32") + "\n" +
+                          tr("Model width / layers: ", "Modellbreite / Schichten: ") +
+                          std::to_string(recent->width) + " / " + std::to_string(recent->layers) +
+                          "\n" + tr("Step / validation: ", "Schritt / Validierung: ") +
+                          std::to_string(recent->step) + " / " +
+                          (recent->loss >= 0 ? number(recent->loss) : "--");
+            dialog_ = Dialog::Recovery;
+        }
+    }
+
+    void open_project(const Recent& recent) {
+        running_ = false;
+        if (session().dirty) {
+            save();
+        }
+        auto data = open_data(recent.train_path, recent.validation_path, recent.options);
+        const auto path = recent.project == "default" ? (recent.imported ? kUserCheckpoint : kDemoCheckpoint)
+                                                       : std::string(kCheckpointDir) + '/' + recent.project + ".stnx";
+        auto loaded = st::load_checkpoint(path, replacement_budget());
+        verify_data_cursor(data, loaded.cursor, loaded.model.config());
+        auto replacement = std::make_unique<st::Model>(std::move(loaded.model));
+        replacement->set_linear_backend(gpu_.get());
+        std::optional<st::LoadedAdapter> adapted;
+        const auto adapter_file = recent.project == "default" ? (recent.imported ? kUserAdapter : kDemoAdapter)
+                                                               : std::string(kCheckpointDir) + '/' + recent.project + ".stna";
+        if (recent.adapter) {
+            adapted.emplace(st::load_adapter(adapter_file, *replacement, replacement_budget()));
+            verify_data_cursor(data, adapted->cursor, replacement->config());
+        }
+        adapter_.reset();
+        model_ = std::move(replacement);
+        data_ = std::move(data);
+        project_ = recent.project;
+        restore_session(loaded.options, loaded.cursor, path);
+        adapter_session_ = {};
+        if (adapted) {
+            adapter_ = std::make_unique<st::Adapter>(std::move(adapted->adapter));
+            restore_session(adapted->options, adapted->cursor, adapter_file);
+        }
+        reset_generation();
+        dialog_ = Dialog::None;
+        message("Project restored. Start to continue training.", "Projekt geladen. Training mit Start fortsetzen.");
+    }
+
+    void write_checkpoint(bool best) {
+        ensure_storage();
         auto& root = model();
         auto& active = session();
-        if (adapter_) {
-            st::save_adapter(adapter_path(), *adapter_, active.options, active.cursor);
-        } else {
-            st::save_checkpoint(checkpoint_path(), root, active.options, active.cursor);
+        auto path = adapter_ ? adapter_path() : checkpoint_path();
+        if (best) {
+            path = tagged_path(std::move(path), ".best");
         }
-        active.dirty = false;
+        if (adapter_) {
+            st::save_adapter(path, *adapter_, active.options, active.cursor);
+        } else {
+            st::save_checkpoint(path, root, active.options, active.cursor);
+        }
+        write_text_file(path + ".run", write_run(active.run, active.cursor.dataset_id, training_step()));
     }
 
-    void verify_cursor(const st::CheckpointCursor& cursor, const st::Config& shape) const {
-        if (shape.vocab != 256 || cursor.dataset_id != data_.id ||
-            data_.validation.size() <= shape.context || data_.train.size() <= shape.context ||
-            cursor.position >= data_.train.size() - shape.context) {
+    void save() {
+        write_checkpoint(false);
+        session().dirty = false;
+        write_recent();
+    }
+
+    void verify_data_cursor(const Data& data, const st::CheckpointCursor& cursor,
+                            const st::Config& shape) const {
+        if (shape.vocab != 256 || cursor.dataset_id != data.id() ||
+            data.corpus.validation_bytes() <= shape.context || data.corpus.train_bytes() <= shape.context ||
+            cursor.position >= data.corpus.train_bytes() - shape.context) {
             throw std::runtime_error(tr("Checkpoint and dataset do not match",
                                         "Checkpoint und Datensatz passen nicht zusammen"));
         }
     }
 
-    void restore_session(const st::Options& options, const st::CheckpointCursor& cursor) {
+    void verify_cursor(const st::CheckpointCursor& cursor, const st::Config& shape) const {
+        verify_data_cursor(data_, cursor, shape);
+    }
+
+    void restore_session(const st::Options& options, const st::CheckpointCursor& cursor,
+                         const std::string& path) {
         auto& active = session();
         active = {};
         active.options = options;
         active.cursor = cursor;
+        if (const auto text = read_text_file(path + ".run")) {
+            const auto state = read_run(*text, cursor.dataset_id, training_step());
+            if (state) {
+                active.run = *state;
+            }
+        }
+        if (const auto text = read_text_file(path + ".best-loss")) {
+            float loss;
+            std::uint64_t dataset;
+            auto source = fields(*text);
+            if (source >> dataset >> loss && at_end(source) && dataset == cursor.dataset_id &&
+                std::isfinite(loss) && loss >= 0) {
+                active.saved_best = loss;
+            }
+        }
         running_ = false;
     }
 
@@ -460,31 +794,68 @@ class Studio {
                                         "Training vor dem Laden speichern"));
         }
         if (adapter_) {
-            auto loaded = st::load_adapter(adapter_path(), *model_, budget());
+            const auto path = adapter_path();
+            auto loaded = st::load_adapter(path, *model_, replacement_budget());
             verify_cursor(loaded.cursor, model_->config());
             adapter_ = std::make_unique<st::Adapter>(std::move(loaded.adapter));
-            restore_session(loaded.options, loaded.cursor);
+            restore_session(loaded.options, loaded.cursor, path);
             return loaded.recovered;
         }
-        auto loaded = st::load_checkpoint(checkpoint_path(), budget());
+        const auto path = checkpoint_path();
+        auto loaded = st::load_checkpoint(path, replacement_budget());
         verify_cursor(loaded.cursor, loaded.model.config());
         model_ = std::make_unique<st::Model>(std::move(loaded.model));
         model_->set_linear_backend(gpu_.get());
-        restore_session(loaded.options, loaded.cursor);
+        restore_session(loaded.options, loaded.cursor, path);
         return loaded.recovered;
     }
 
-    void switch_data() {
-        auto replacement = data_.imported ? demo() : import_txt(config().context);
+    void switch_data(Data replacement) {
+        running_ = false;
         if (session().dirty) {
             save();
         }
+        std::unique_ptr<st::Model> continued;
+        if (continue_weights_) {
+            if (!model_ || adapter_) {
+                throw std::runtime_error("Load a trained base model before opening continued pretraining");
+            }
+            const auto context = model_->config().context;
+            if (replacement.corpus.train_bytes() <= context || replacement.corpus.validation_bytes() <= context) {
+                throw std::runtime_error("New corpus is shorter than the model context");
+            }
+            st::State weights;
+            weights.weights = model_->state().weights;
+            weights.first.resize(weights.weights.size());
+            weights.second.resize(weights.weights.size());
+            continued = std::make_unique<st::Model>(model_->config(), std::move(weights), replacement_budget());
+            continued->set_linear_backend(gpu_.get());
+        }
         data_ = std::move(replacement);
+        if (!pending_project_.empty()) {
+            project_ = std::exchange(pending_project_, {});
+        }
         adapter_.reset();
-        model_.reset();
+        model_ = std::move(continued);
         adapter_session_ = {};
         base_session_ = {};
-        running_ = false;
+        reset_generation();
+        dialog_ = Dialog::None;
+        if (continue_weights_) {
+            continue_weights_ = false;
+            base_session_.cursor.dataset_id = data_.id();
+            base_session_.cursor.validation_loss = validate();
+            base_session_.dirty = true;
+            edit_goal();
+            show_settings();
+            return;
+        }
+        if (project_wizard_) {
+            project_wizard_ = false;
+            wizard_goal_ = true;
+            model_details();
+            return;
+        }
         message("Dataset opened. Start a model or load its saved checkpoint.",
                 "Datensatz geoeffnet. Training starten oder Stand laden.");
     }
@@ -510,19 +881,371 @@ class Studio {
         return std::nullopt;
     }
 
+    static void draw_lines(const Canvas& canvas, int x, int y, std::string_view text, int width,
+                           int rows) {
+        for (int row = 0; row < rows && !text.empty(); ++row) {
+            const auto before = text;
+            int columns = 0;
+            while (!text.empty() && text.front() != '\n' && columns < width) {
+                (void)take_glyph(text);
+                ++columns;
+            }
+            canvas.text(x, y + row * 24, before.substr(0, before.size() - text.size()), 2);
+            if (!text.empty() && text.front() == '\n') {
+                text.remove_prefix(1);
+            }
+        }
+    }
+
+    void save_preferences() const {
+        ensure_storage();
+        write_text_file(kPreferences, write_preferences(preferences_));
+    }
+
+    void show_settings() {
+        running_ = false;
+        const auto shape = model_ ? model_->config() : config();
+        const auto& active = session();
+        const auto& plan = active.run.plan;
+        modal_title_ = tr("Studio settings", "Studio-Einstellungen");
+        modal_text_ = tr("Project: ", "Projekt: ") + project_ + " / " +
+                      (data_.imported() ? data_.train_path : "Demo") + '\n' +
+                      tr("Params / context / batch: ", "Parameter / Kontext / Batch: ") +
+                      std::to_string(st::Model::parameter_count(shape)) + " / " + std::to_string(shape.context) +
+                      " / " + std::to_string(plan.batch) + '\n' +
+                      tr("Effective learning rate: ", "Effektive Lernrate: ") + number(effective_learning_rate(), 6) +
+                      "\n" + tr("Goal 0 step / 1 epoch / 2 tokens: ", "Ziel 0 Schritt / 1 Epoche / 2 Tokens: ") +
+                      std::to_string(static_cast<unsigned>(plan.goal)) + " / " + std::to_string(plan.target) +
+                      "\n" + tr("Expert 0 SGD / 1 Momentum / 2 Adam / 3 AdamW", "Experte 0 SGD / 1 Momentum / 2 Adam / 3 AdamW") +
+                      "\n" + tr("Language: ", "Sprache: ") + tr("English", "Deutsch") +
+                      " / Touch: " + (preferences_.touch ? tr("on", "an") : tr("off", "aus")) +
+                      " / " + tr("validation curve: ", "Validierungskurve: ") +
+                      (preferences_.show_validation ? tr("on", "an") : tr("off", "aus")) +
+                      "\n" + tr("Sample: temperature / top-k / top-p / penalty / seed / length", "Sampling: Temperatur / Top-k / Top-p / Strafe / Seed / Länge") +
+                      "\n" + write_sampling(preferences_);
+        dialog_ = Dialog::Settings;
+    }
+
+    void edit_goal() {
+        auto& active = session();
+        const auto current = std::to_string(static_cast<unsigned>(active.run.plan.goal)) + " " +
+                             std::to_string(active.run.plan.target);
+        const auto text = input(tr("Goal type and total (0 disables goal)", "Zieltyp und Gesamtziel (0 deaktiviert)"),
+                                current.c_str(), 40);
+        if (text) {
+            if (!read_goal(*text, active.run.plan)) {
+                throw std::invalid_argument("Goal type must be 0, 1 or 2 with nonnegative total");
+            }
+            active.dirty = true;
+        }
+    }
+
+    void edit_expert() {
+        auto& active = session();
+        const auto current = write_expert(active.options, active.run.plan);
+        const auto text = input(tr("Opt LR Clip WD Batch Warmup Cosine Final Patience Delta",
+                                   "Opt LR Clip WD Batch Warmup Kosinus Ende Geduld Delta"),
+                                current.c_str(), 140);
+        if (text) {
+            if (!read_expert(*text, active.options, active.run.plan)) {
+                throw std::invalid_argument("Invalid expert values. Batch must be 1 through 8.");
+            }
+            active.run.validation.stale = 0;
+            active.dirty = true;
+        }
+    }
+
+    void edit_sampling() {
+        const auto current = write_sampling(preferences_);
+        const auto text = input(tr("Temperature Top-k Top-p Penalty Seed Length",
+                                   "Temperatur Top-k Top-p Strafe Seed Länge"), current.c_str(), 140);
+        if (text) {
+            if (!read_sampling(*text, preferences_)) {
+                throw std::invalid_argument("Invalid sampling values");
+            }
+            save_preferences();
+        }
+    }
+
+    void show_projects() {
+        running_ = false;
+        modal_title_ = tr("Training projects", "Trainingsprojekte");
+        modal_text_ = tr("Current project: ", "Aktuelles Projekt: ") + project_ + "\n" +
+                      tr("New project: name, data, model and training goal.", "Neues Projekt: Name, Datensatz, Modell und Trainingsziel.") + "\n" +
+                      tr("Continue weights: choose a new corpus with a fresh optimizer.", "Gewichte fortsetzen: Neuer Datensatz und frischer Optimizer.");
+        if (auto* dir = opendir(kConfigDir)) {
+            std::vector<std::string> names;
+            while (const auto* entry = readdir(dir)) {
+                const std::string_view filename(entry->d_name);
+                if (filename.size() > 8 && filename.substr(filename.size() - 8) == ".project") {
+                    names.emplace_back(filename.substr(0, filename.size() - 8));
+                }
+            }
+            closedir(dir);
+            std::sort(names.begin(), names.end());
+            if (!names.empty()) {
+                modal_text_ += "\n\n" + std::string(tr("Saved: ", "Gespeichert: "));
+                for (std::size_t i = 0; i < std::min<std::size_t>(names.size(), 12); ++i) {
+                    modal_text_ += (i == 0 ? "" : ", ") + names[i];
+                }
+            }
+        }
+        dialog_ = Dialog::Projects;
+    }
+
+    void begin_project(bool continued) {
+        if (continued && (!model_ || adapter_ || model_->state().step == 0)) {
+            throw std::runtime_error("Train or load a base model and exit LoRA first");
+        }
+        const auto name = input(tr("New project name (letters, digits, - or _)", "Projektname (Buchstaben, Ziffern, - oder _)"), "", 32);
+        if (!name) {
+            return;
+        }
+        if (!safe_project_name(*name) || *name == "default" || *name == "demo" || *name == "txt" ||
+            read_text_file(project_path(*name))) {
+            throw std::invalid_argument("Use a unique project name with letters, digits, - or _");
+        }
+        pending_project_ = *name;
+        continue_weights_ = continued;
+        project_wizard_ = !continued;
+        show_datasets(true);
+    }
+
+    void show_datasets(bool scan) {
+        running_ = false;
+        if (scan) {
+            dataset_files_.clear();
+            dataset_files_.emplace_back();
+            if (auto* dir = opendir(kDatasetDir)) {
+                while (const auto* entry = readdir(dir)) {
+                    const std::string_view name(entry->d_name);
+                    if ((name.size() > 4 && name.substr(name.size() - 4) == ".txt") ||
+                        (name.size() > 6 && name.substr(name.size() - 6) == ".jsonl")) {
+                        dataset_files_.emplace_back(name);
+                    }
+                    if (dataset_files_.size() == 128) {
+                        break;
+                    }
+                }
+                closedir(dir);
+            }
+            std::sort(dataset_files_.begin(), dataset_files_.end());
+            dataset_index_ = 0;
+        }
+        modal_title_ = tr("Select dataset", "Datensatz auswählen");
+        modal_text_.clear();
+        const auto first = (dataset_index_ / 8) * 8;
+        for (auto index = first; index < std::min(dataset_files_.size(), first + 8); ++index) {
+            modal_text_ += index == dataset_index_ ? "> " : "  ";
+            modal_text_ += dataset_files_[index].empty() ? tr("Bundled demo", "Mitgelieferte Demo") : dataset_files_[index];
+            modal_text_ += '\n';
+        }
+        dialog_ = Dialog::Datasets;
+    }
+
+    void choose_dataset(bool advanced) {
+        const auto& name = dataset_files_[dataset_index_];
+        auto path = name.empty() ? std::string{} : std::string(kDatasetDir) + '/' + name;
+        auto validation = std::string{};
+        st::DatasetOptions options;
+        if (path.size() > 6 && path.substr(path.size() - 6) == ".jsonl") {
+            options.format = st::DatasetFormat::JsonlText;
+        }
+        if (advanced) {
+            const auto chosen = input(tr("Training SD path", "SD-Pfad für Trainingsdatei"), path.empty() ? kDataset : path.c_str(), 240);
+            if (!chosen) {
+                return;
+            }
+            path = *chosen;
+            const auto valid_path = input(tr("Validation SD path or - for split", "SD-Validierungsdatei oder - für Aufteilung"), "-", 240);
+            if (!valid_path) {
+                return;
+            }
+            validation = *valid_path == "-" ? "" : *valid_path;
+            const auto format = input(tr("Format 0 TXT 1 JSONL 2 Q-A 3 Chat / Field / Seed / Dedupe", "Format 0 TXT 1 JSONL 2 Frage-Antwort 3 Chat / Feld / Seed / Duplikate"), "0 text 0 1", 80);
+            if (!format) {
+                return;
+            }
+            auto source = fields(*format);
+            unsigned number;
+            if (!(source >> number >> options.text_field >> options.shuffle_seed >> options.deduplicate) ||
+                !at_end(source) || number > 3) {
+                throw std::invalid_argument("Expected format, text field, seed and 0 or 1 for deduplication");
+            }
+            options.format = static_cast<st::DatasetFormat>(number);
+        }
+        switch_data(open_data(std::move(path), std::move(validation), options));
+    }
+
+    void dataset_details() {
+        const auto& stats = data_.corpus.stats();
+        modal_title_ = tr("Current dataset", "Aktueller Datensatz");
+        modal_text_ = (data_.imported() ? data_.train_path : "Demo") + "\n" +
+                      tr("Source bytes / text bytes / codepoints: ", "Quelldatei-Bytes / Text-Bytes / Zeichen: ") +
+                      std::to_string(stats.file_bytes) + " / " + std::to_string(stats.text_bytes) + " / " +
+                      std::to_string(stats.codepoints) + "\n" +
+                      tr("Unusual / duplicates / rejected lines: ", "Ungewöhnlich / Duplikate / verworfene Zeilen: ") +
+                      std::to_string(stats.unusual_characters) + " / " + std::to_string(stats.duplicates) + " / " +
+                      std::to_string(stats.rejected_lines) + "\n";
+        if (!stats.issues.empty()) {
+            modal_text_ += tr("First rejected line: ", "Erste verworfene Zeile: ") +
+                           std::to_string(stats.issues.front().line) + " / " + stats.issues.front().message + '\n';
+        }
+        modal_text_ += "\n" + stats.preview.substr(0, 330);
+        dialog_ = Dialog::Message;
+    }
+
+    void reset_generation() {
+        generation_.reset();
+        comparison_.reset();
+        comparison_model_.reset();
+        chat_history_.clear();
+        generated_ = 0;
+        generation_running_ = false;
+    }
+
     void generate() {
         running_ = false;
-        auto& current = model();
-        if (const auto text =
-                input(tr("Generate a text sample", "Textprobe generieren"), "The blue train", 64)) {
-            const auto prompt = byte_tokens(*text);
-            const auto tokens =
-                adapter_ ? adapter_->generate(prompt, 64) : current.generate(prompt, 64);
-            modal_text_ = sample_text(tokens);
-            modal_title_ = tr("Generated sample", "Generierte Textprobe");
-            model_modal_ = false;
-            modal_ = true;
+        (void)model();
+        generation_running_ = false;
+        show_generation();
+    }
+
+    void show_generation() {
+        modal_title_ = tr("Text playground", "Text-Playground");
+        modal_text_ = tr("Saved prompt: ", "Gespeicherter Prompt: ") +
+                      (prompts_.empty() ? std::string("The blue train") : prompts_[prompt_index_]) + '\n';
+        if (generation_) {
+            modal_text_ += tr("Prompt: ", "Eingabe: ") + last_prompt_ + '\n';
+            const auto& tokens = generation_->tokens();
+            const std::vector<std::uint16_t> tail(tokens.end() - static_cast<std::ptrdiff_t>(generated_), tokens.end());
+            if (comparison_) {
+                const auto& baseline = comparison_->tokens();
+                const std::vector<std::uint16_t> baseline_tail(
+                    baseline.end() - static_cast<std::ptrdiff_t>(comparison_generated_), baseline.end());
+                modal_text_ += comparison_label_ + ": " + sample_text(baseline_tail) + '\n';
+            }
+            modal_text_ += tr("Active: ", "Aktiv: ") + sample_text(tail) + '\n';
         }
+        const auto count = generation_ ? generation_->tokens().size() : chat_history_.size();
+        modal_text_ += tr("Context free / generated: ", "Kontext frei / generiert: ") +
+                       std::to_string(model_->config().context - std::min<std::size_t>(model_->config().context, count)) +
+                       " / " + std::to_string(generated_) + '\n';
+        if (generation_running_) {
+            modal_text_ += tr("Generating... B cancels.", "Generiert... B bricht ab.");
+        }
+        dialog_ = Dialog::Generation;
+    }
+
+    void save_prompt(std::string text) {
+        for (auto& ch : text) {
+            if (ch == '\n' || ch == '\r') {
+                ch = ' ';
+            }
+        }
+        prompts_.erase(std::remove(prompts_.begin(), prompts_.end(), text), prompts_.end());
+        prompts_.push_front(std::move(text));
+        if (prompts_.size() > 5) {
+            prompts_.pop_back();
+        }
+        prompt_index_ = 0;
+        std::string output;
+        for (const auto& saved : prompts_) {
+            output += saved + '\n';
+        }
+        ensure_storage();
+        write_text_file(kPromptLibrary, output);
+    }
+
+    void start_generation(bool chat, bool compare, bool base) {
+        const auto selected = prompts_.empty() ? std::string("The blue train") : prompts_[prompt_index_];
+        const auto prompt = input(tr("Prompt", "Eingabe"), selected.c_str(), 64);
+        if (!prompt) {
+            return;
+        }
+        last_prompt_ = *prompt;
+        try {
+            save_prompt(*prompt);
+        } catch (const std::exception& e) {
+            error("Prompt library not saved", "Prompt-Bibliothek nicht gespeichert", e);
+        }
+        auto prompt_tokens = byte_tokens(chat ? "\nUser: " + *prompt + "\nAssistant: " : *prompt);
+        if (chat && !chat_history_.empty()) {
+            prompt_tokens.insert(prompt_tokens.begin(), chat_history_.begin(), chat_history_.end());
+        }
+        if (prompt_tokens.size() > 1024) {
+            prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.end() - 1024);
+        }
+        generation_.reset();
+        comparison_.reset();
+        comparison_model_.reset();
+        generated_ = 0;
+        comparison_generated_ = 0;
+        const bool use_adapter = adapter_ && !base;
+        generation_step_ = use_adapter ? adapter_->state().step : model_->state().step;
+        generation_on_adapter_ = use_adapter;
+        generation_settings_ = preferences_;
+        if (use_adapter) {
+            generation_.emplace(*adapter_, prompt_tokens, generation_settings_.sampling);
+        } else {
+            generation_.emplace(*model_, prompt_tokens, generation_settings_.sampling);
+        }
+        if (compare) {
+            if (adapter_) {
+                comparison_.emplace(*model_, prompt_tokens, generation_settings_.sampling);
+                comparison_label_ = tr("Base", "Basis");
+            } else {
+                const auto path = tagged_path(checkpoint_path(), ".initial");
+                auto loaded = st::load_checkpoint(path, replacement_budget());
+                verify_cursor(loaded.cursor, loaded.model.config());
+                comparison_model_ = std::make_unique<st::Model>(std::move(loaded.model));
+                comparison_.emplace(*comparison_model_, prompt_tokens, generation_settings_.sampling);
+                comparison_label_ = tr("Initial", "Ausgangsmodell");
+            }
+        }
+        generation_running_ = true;
+        show_generation();
+    }
+
+    void advance_generation() {
+        if (!generation_running_) {
+            return;
+        }
+        try {
+            generation_->next();
+            ++generated_;
+            if (comparison_) {
+                comparison_->next();
+                ++comparison_generated_;
+            }
+            if (generated_ >= generation_settings_.max_tokens && generated_ != 0) {
+                generation_running_ = false;
+            }
+        } catch (...) {
+            generation_running_ = false;
+            throw;
+        }
+        chat_history_ = generation_->tokens();
+        show_generation();
+    }
+
+    void export_generation() {
+        if (!generation_ || generated_ == 0) {
+            throw std::runtime_error("Generate text before exporting");
+        }
+        ensure_storage();
+        const auto& tokens = generation_->tokens();
+        const std::vector<std::uint16_t> response(tokens.end() - static_cast<std::ptrdiff_t>(generated_), tokens.end());
+        const std::vector<std::uint16_t> prompt(tokens.begin(), tokens.end() - static_cast<std::ptrdiff_t>(generated_));
+        auto output = output_fields();
+        output << "SwitchTrain NX sample\nProject: " << project_ << "\nDataset ID: " << data_.id()
+               << "\nModel: " << (generation_on_adapter_ ? "LoRA" : "base") << "\nStep: " << generation_step_
+               << "\nSampling (temperature top-k top-p penalty seed length): " << write_sampling(generation_settings_)
+               << "\n\nPrompt:\n" << sample_text(prompt) << "\n\nOutput:\n" << sample_text(response) << "\n";
+        const auto path = std::string(kExportDir) + '/' + project_ + '-' + std::to_string(std::time(nullptr)) +
+                          '-' + std::to_string(armGetSystemTick()) + ".txt";
+        write_text_file(path, output.str());
+        modal_text_ += "\n" + std::string(tr("Saved to exports/", "Unter exports/ gespeichert"));
     }
 
     void self_test() {
@@ -549,8 +1272,8 @@ class Studio {
                               : tr("CPU self-test failed", "CPU-Selbsttest fehlgeschlagen");
         modal_text_ = std::string("Loss ") + number(before) + " -> " + number(after) + "  /  " +
                       sample_text(result);
-        model_modal_ = false;
-        modal_ = true;
+        self_test_status_ = passed ? "passed" : "failed";
+        dialog_ = Dialog::Diagnostics;
     }
 
     void toggle_gpu() {
@@ -593,25 +1316,35 @@ class Studio {
                       tr(" layers / ", " Schichten / ") + std::to_string(shape.heads) +
                       tr(" heads / ", " Koepfe / ") +
                       std::to_string((st::Model::required_bytes(shape) + 1023) / 1024) +
-                      tr(" KiB estimated", " KiB geschaetzt");
-        model_modal_ = true;
-        modal_ = true;
+                      tr(" KiB estimated", " KiB geschätzt") + '\n' +
+                      tr("New model positions: ", "Positionen neuer Modelle: ") +
+                      (rotary_ ? "RoPE" : tr("Absolute", "Absolut")) + "\n" +
+                      tr("Training targets and optimizer are configured in Settings.",
+                         "Trainingsziel und Optimizer werden in den Einstellungen gewählt.");
+        if (adapter_) {
+            const auto& targets = adapter_->configs();
+            modal_text_ += "\nLoRA: " + std::to_string(targets.size()) + tr(" targets / ", " Ziele / ") +
+                           std::to_string(st::Adapter::parameter_count(shape, targets)) +
+                           tr(" parameters / ", " Parameter / ") +
+                           std::to_string(st::Adapter::required_bytes(shape, targets) / 1024) + " KiB";
+        }
+        dialog_ = Dialog::Models;
     }
 
-    void create_model(bool nano) {
-        modal_ = false;
+    void create_model(int preset) {
+        dialog_ = Dialog::None;
         if (adapter_) {
             throw std::runtime_error(
                 tr("Exit LoRA mode before creating a model", "Vor dem Erstellen LoRA beenden"));
         }
         st::Config shape = config();
         std::uint32_t seed = 23;
-        if (nano) {
+        if (preset == 1) {
             shape.context = 32;
             shape.width = 64;
             shape.hidden = 128;
             shape.layers = 2;
-        } else {
+        } else if (preset == 0) {
             const auto text = input(tr("Context Width Heads Hidden Layers Seed",
                                        "Kontext Breite Koepfe FFN Schichten Seed"),
                                     "16 32 4 64 1 23", 48);
@@ -626,23 +1359,41 @@ class Studio {
             shape.layers = values[4];
             seed = values[5];
         }
-        if (shape.context > kMaxContext || shape.context >= data_.validation.size() ||
-            shape.context >= data_.train.size() || shape.width > 128 || shape.layers > 4 ||
+        shape.positions = rotary_ ? st::PositionEncoding::Rotary : st::PositionEncoding::Absolute;
+        if (shape.context > kMaxContext || shape.context >= data_.corpus.validation_bytes() ||
+            shape.context >= data_.corpus.train_bytes() || shape.width > 128 || shape.layers > 4 ||
             shape.hidden > 512 || shape.heads > 8) {
             throw std::runtime_error(
                 tr("Use context <=64, width <=128, heads <=8, FFN <=512, and layers <=4",
                    "Kontext <=64, Breite <=128, Koepfe <=8, FFN <=512, Schichten <=4"));
         }
-        auto replacement = std::make_unique<st::Model>(shape, seed, budget());
+        if (st::Model::required_bytes(shape) > replacement_budget()) {
+            auto small = shape;
+            while (small.context > 1 && st::Model::required_bytes(small) > replacement_budget()) {
+                --small.context;
+            }
+            throw std::runtime_error(std::string(tr("Try Quick preset or Application Mode; context estimate: ",
+                                                     "Quick-Preset oder Application Mode nutzen; Kontextschätzung: ")) +
+                                     (st::Model::required_bytes(small) <= replacement_budget() ? std::to_string(small.context) : "--"));
+        }
+        auto replacement = std::make_unique<st::Model>(shape, seed, replacement_budget());
         replacement->set_linear_backend(gpu_.get());
-        const float initial_loss = replacement->loss(sequence(data_.validation, 0, shape.context));
+        const float initial_loss = validate_on(*replacement, data_, nullptr, shape.context);
         if (session().dirty) {
             save();
         }
+        reset_generation();
         model_ = std::move(replacement);
         base_session_ = {};
-        base_session_.cursor.dataset_id = data_.id;
+        base_session_.cursor.dataset_id = data_.id();
+        base_session_.cursor.random_state = seed;
         base_session_.cursor.validation_loss = initial_loss;
+        if (wizard_goal_) {
+            wizard_goal_ = false;
+            edit_goal();
+            show_settings();
+            return;
+        }
         message("Model created. Select Start to train.", "Modell erstellt. Mit Start trainieren.");
     }
 
@@ -652,6 +1403,7 @@ class Studio {
             save();
         }
         if (adapter_) {
+            reset_generation();
             adapter_.reset();
             adapter_session_ = {};
             message("Base training selected", "Basistraining ausgewaehlt");
@@ -661,14 +1413,45 @@ class Studio {
             throw std::runtime_error(tr("Train or load a native base checkpoint first",
                                         "Zuerst ein Basismodell trainieren oder laden"));
         }
-        st::AdapterConfig options;
-        adapter_ = std::make_unique<st::Adapter>(*model_, options, 29, budget());
+        modal_title_ = tr("Create LoRA adapter", "LoRA-Adapter erstellen");
+        modal_text_ = tr("Default: output head, rank 4, alpha 8.", "Standard: Ausgabekopf, Rang 4, Alpha 8.");
+        modal_text_ += "\n" + std::string(tr("Target flags: 1 QKV, 2 attention output, 4 FF up, 8 FF down, 16 head.",
+                                             "Zielflags: 1 QKV, 2 Attention-Ausgabe, 4 FF auf, 8 FF ab, 16 Ausgabekopf."));
+        modal_text_ += "\n" + std::string(tr("Add flags to select targets. Layers are zero-based.",
+                                             "Flags addieren, um Ziele zu kombinieren. Schichtzählung beginnt bei 0."));
+        dialog_ = Dialog::Adapters;
+    }
+
+    void create_adapter(bool custom) {
+        unsigned rank = 4, targets = 16, layer = 0;
+        float alpha = 8.0F;
+        if (custom) {
+            const auto text = input(tr("Rank Alpha Target Flags Layer", "Rang Alpha Zielflags Schicht"), "4 8 16 0", 48);
+            if (!text) {
+                return;
+            }
+            auto source = fields(*text);
+            if (!(source >> rank >> alpha >> targets >> layer) || !at_end(source) || targets == 0 || targets > 31) {
+                throw std::invalid_argument("Expected rank, alpha, target flags 1–31, and layer");
+            }
+        }
+        std::vector<st::AdapterConfig> configs;
+        for (unsigned target = 0; target < 5; ++target) {
+            if ((targets & (1U << target)) != 0) {
+                configs.push_back({rank, alpha, static_cast<st::AdapterTarget>(target), target == 4 ? 0U : layer});
+            }
+        }
+        if (st::Adapter::required_bytes(model_->config(), configs) > budget()) {
+            throw std::runtime_error("LoRA exceeds memory budget. Use a smaller rank, fewer targets or Application Mode.");
+        }
+        reset_generation();
+        adapter_ = std::make_unique<st::Adapter>(st::Adapter::multi(*model_, std::move(configs), 29, budget()));
         adapter_session_ = {};
-        adapter_session_.cursor.dataset_id = data_.id;
+        adapter_session_.cursor.dataset_id = data_.id();
         adapter_session_.options.learning_rate = 0.005f;
         adapter_session_.cursor.validation_loss = validate();
-        message("LoRA rank 4 / output head. Base frozen. Start or load adapter.",
-                "LoRA-Rang 4 / Ausgabekopf. Basis fixiert. Adapter starten oder laden.");
+        message("Base frozen. Start LoRA or load its checkpoint.", "Basis fixiert. LoRA starten oder Stand laden.");
+        model_details();
     }
 
     void run_action(int index) {

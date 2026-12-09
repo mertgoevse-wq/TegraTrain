@@ -14,12 +14,23 @@
 #ifdef STNX_TEST_HORIZON_RENAME
 #include <cerrno>
 #include <cstring>
+#include <sys/statvfs.h>
 
 namespace {
 bool fail_temporary_rename = false;
-}
+bool simulate_full_volume = false;
+} // namespace
 
 extern "C" int __real_rename(const char*, const char*);
+extern "C" int __real_statvfs(const char*, struct statvfs*);
+
+extern "C" int __wrap_statvfs(const char* path, struct statvfs* info) {
+    const int result = __real_statvfs(path, info);
+    if (result == 0 && simulate_full_volume) {
+        info->f_bavail = 0;
+    }
+    return result;
+}
 
 extern "C" int __wrap_rename(const char* old_path, const char* new_path) {
     if (std::filesystem::exists(new_path)) {
@@ -106,6 +117,7 @@ void exercise_checkpoints(const Workspace& workspace) {
     model.train(tokens, options);
     const st::CheckpointCursor cursor{3, 900, 0x1122334455667788ULL, 159, 2.5f};
     st::save_checkpoint(path.u8string(), model, options, cursor);
+    check(read_bytes(path).at(8) == 1, "Default absolute model stopped writing v1");
     auto loaded = st::load_checkpoint(path.u8string(), st::Model::required_bytes(config));
     const auto& restored = loaded.model.config();
     check(restored.vocab == config.vocab && restored.context == config.context &&
@@ -132,6 +144,11 @@ void exercise_checkpoints(const Workspace& workspace) {
 
     const auto initial_bytes = read_bytes(path);
 #ifdef STNX_TEST_HORIZON_RENAME
+    simulate_full_volume = true;
+    expect_rejection([&] { st::save_checkpoint(path.u8string(), model, options); },
+                     "A full volume accepted a new checkpoint");
+    simulate_full_volume = false;
+    check(read_bytes(path) == initial_bytes, "Low disk space changed the previous checkpoint");
     fail_temporary_rename = true;
     expect_rejection([&] { st::save_checkpoint(path.u8string(), model, options); },
                      "Writer ignored a publication failure");
@@ -227,6 +244,39 @@ void exercise_adapters(const Workspace& workspace) {
                      "Adapter loader accepted modified payload");
 }
 
+void exercise_v2(const Workspace& workspace) {
+    const auto model_path = workspace.directory / "rotary.stnx";
+    const auto adapter_path = workspace.directory / "multiple.stna";
+    const st::Config config{16, 5, 12, 3, 24, 2, st::PositionEncoding::Rotary};
+    st::Model model(config, 27);
+    const std::vector<std::uint16_t> tokens{0, 4, 8, 12, 15, 2};
+    const st::Options options;
+    model.train(tokens, options);
+    st::save_checkpoint(model_path.u8string(), model, options);
+    const auto loaded = st::load_checkpoint(model_path.u8string());
+    check(loaded.model.config().positions == st::PositionEncoding::Rotary &&
+              same_state(model.state(), loaded.model.state()),
+          "v2 model lost its rotary layout or training state");
+    const std::vector<st::AdapterConfig> targets{{2, 4.f, st::AdapterTarget::Qkv, 1},
+                                                 {4, 8.f, st::AdapterTarget::Output, 0}};
+    auto adapter = st::Adapter::multi(model, targets, 12);
+    adapter.train(tokens, options);
+    st::save_adapter(adapter_path.u8string(), adapter, options);
+    auto revived = st::load_adapter(adapter_path.u8string(), loaded.model);
+    check(revived.adapter.configs().size() == 2 && revived.adapter.configs()[0].layer == 1 &&
+              revived.adapter.configs()[1].target == st::AdapterTarget::Output &&
+              same_state(revived.adapter.state(), adapter.state()),
+          "v2 adapter lost its projections or optimizer state");
+    check(revived.adapter.train(tokens, options) == adapter.train(tokens, options),
+          "Resumed v2 adapter changed the next result");
+    auto absolute = config;
+    absolute.positions = st::PositionEncoding::Absolute;
+    st::Model wrong_base(absolute, model.state());
+    expect_rejection(
+        [&] { st::load_adapter(adapter_path.u8string(), wrong_base); },
+        "A rotary adapter was accepted against an absolute base with the same weights");
+}
+
 } // namespace
 
 int main() {
@@ -234,6 +284,7 @@ int main() {
         const Workspace workspace;
         exercise_checkpoints(workspace);
         exercise_adapters(workspace);
+        exercise_v2(workspace);
         std::cout << "Checkpoint and adapter round trip, resume, and rejection tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

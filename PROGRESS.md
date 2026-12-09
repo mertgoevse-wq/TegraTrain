@@ -1,5 +1,9 @@
 # Progress
 
+## Paused 0.2.0 work
+
+The currently committed development snapshot is paused at the user's request. See [HANDOFF.md](HANDOFF.md) for the latest verification, build issue, repository paths and resume order. The earlier 0.1.0 release remains the packaged baseline.
+
 ## 2026-12-09
 
 - Initialized a project-local Git repository and recorded the installed devkitPro toolchain and upstream platform research. Created TegraNova-inspired README art and a baseline JPEG app icon.

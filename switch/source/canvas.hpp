@@ -26,7 +26,31 @@ inline constexpr Color warning = rgba(255, 194, 138);
 
 using Glyph = std::array<unsigned char, 7>;
 
-constexpr Glyph glyph(char c) {
+inline char32_t take_glyph(std::string_view& text) {
+    const auto first = static_cast<unsigned char>(text.front());
+    text.remove_prefix(1);
+    if (first < 0x80) {
+        return first;
+    }
+    if (first < 0xc2 || first > 0xf4) {
+        return U'?';
+    }
+    const int extra = first < 0xe0 ? 1 : (first < 0xf0 ? 2 : 3);
+    char32_t value = first & (0x7fU >> (extra + 1));
+    for (int i = 0; i < extra; ++i) {
+        if (text.empty() || (static_cast<unsigned char>(text.front()) & 0xc0) != 0x80) {
+            return U'?';
+        }
+        value = (value << 6) | (static_cast<unsigned char>(text.front()) & 0x3f);
+        text.remove_prefix(1);
+    }
+    constexpr char32_t minimum[]{0, 0x80, 0x800, 0x10000};
+    return value < minimum[extra] || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)
+               ? U'?'
+               : value;
+}
+
+constexpr Glyph glyph(char32_t c) {
     switch (c) {
     case 'A':
         return {14, 17, 17, 31, 17, 17, 17};
@@ -132,6 +156,20 @@ constexpr Glyph glyph(char c) {
         return {0, 17, 17, 17, 15, 1, 14};
     case 'z':
         return {0, 0, 31, 2, 4, 8, 31};
+    case U'ä':
+        return {10, 0, 14, 1, 15, 17, 15};
+    case U'ö':
+        return {10, 0, 14, 17, 17, 17, 14};
+    case U'ü':
+        return {10, 0, 17, 17, 17, 19, 13};
+    case U'Ä':
+        return {10, 0, 14, 17, 31, 17, 17};
+    case U'Ö':
+        return {10, 0, 14, 17, 17, 17, 14};
+    case U'Ü':
+        return {10, 0, 17, 17, 17, 17, 14};
+    case U'ß':
+        return {12, 18, 18, 28, 18, 18, 28};
     case '0':
         return {14, 17, 19, 21, 25, 17, 14};
     case '1':
@@ -236,8 +274,8 @@ struct Canvas {
     }
 
     void text(int x, int y, std::string_view value, int scale, Color color = foreground) const {
-        for (const char c : value) {
-            const auto bitmap = glyph(c);
+        while (!value.empty()) {
+            const auto bitmap = glyph(take_glyph(value));
             for (int row = 0; row < 7; ++row) {
                 for (int column = 0; column < 5; ++column) {
                     if ((bitmap[row] & (16 >> column)) != 0) {

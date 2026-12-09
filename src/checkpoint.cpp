@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <windows.h>
 #else
+#include <sys/statvfs.h>
 #include <unistd.h>
 #endif
 #ifdef __SWITCH__
@@ -40,7 +41,8 @@ namespace {
 using Signature = std::array<unsigned char, 8>;
 constexpr Signature checkpoint_magic{'S', 'T', 'N', 'X', 'C', 'K', 'P', 'T'};
 constexpr Signature adapter_magic{'S', 'T', 'N', 'X', 'L', 'O', 'R', 'A'};
-constexpr uint32_t format_version = 1;
+constexpr uint32_t original_version = 1;
+constexpr uint32_t extended_version = 2;
 constexpr size_t block_floats = 1024;
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 
@@ -49,6 +51,31 @@ struct FileCloser {
 };
 
 using File = std::unique_ptr<std::FILE, FileCloser>;
+
+void check_storage(const std::string& path, const State& state) {
+    const auto separator = path.find_last_of("/\\");
+    const auto parent =
+        separator == std::string::npos ? std::string(".") : path.substr(0, separator + 1);
+    const auto payload =
+        (static_cast<uint64_t>(state.weights.size()) + state.first.size() + state.second.size()) *
+        sizeof(float);
+    // Reserve room for the format header and filesystem metadata alongside the old file.
+    const auto needed = payload + 4096;
+#ifdef _WIN32
+    ULARGE_INTEGER available{};
+    const bool full = GetDiskFreeSpaceExW(std::filesystem::u8path(parent).c_str(), &available,
+                                          nullptr, nullptr) &&
+                      available.QuadPart < needed;
+#else
+    struct statvfs space{};
+    const bool known = statvfs(parent.c_str(), &space) == 0 && space.f_frsize != 0;
+    const bool full = known && space.f_bavail < (needed + space.f_frsize - 1) / space.f_frsize;
+#endif
+    if (full) {
+        throw std::system_error(std::make_error_code(std::errc::no_space_on_device),
+                                "Checkpoint needs room for a new copy");
+    }
+}
 
 [[noreturn]] void io_error(const char* operation) {
     throw std::system_error(errno, std::generic_category(), operation);
@@ -333,12 +360,14 @@ File require_file(const std::string& path) {
     return file;
 }
 
-void read_header(Reader& reader, const Signature& magic) {
+uint32_t read_header(Reader& reader, const Signature& magic) {
     Signature signature{};
     reader.bytes(signature.data(), signature.size());
-    if (signature != magic || reader.integer() != format_version) {
+    const auto version = reader.integer();
+    if (signature != magic || (version != original_version && version != extended_version)) {
         throw std::runtime_error("Unsupported training state format");
     }
+    return version;
 }
 
 Options read_options(Reader& reader) {
@@ -392,9 +421,9 @@ void read_tensors(Reader& reader, State& state, size_t count, size_t required, s
     }
 }
 
-void write_header(Writer& writer, const Signature& magic) {
+void write_header(Writer& writer, const Signature& magic, uint32_t version) {
     writer.bytes(magic.data(), magic.size());
-    writer.integer(format_version);
+    writer.integer(version);
 }
 
 void write_training_state(Writer& writer, const Options& options, const CheckpointCursor& cursor,
@@ -427,9 +456,16 @@ std::array<uint32_t, 6> config_fields(const Config& config) {
 LoadedCheckpoint read_checkpoint(const std::string& path, size_t budget) {
     auto file = require_file(path);
     Reader reader{file.get()};
-    read_header(reader, checkpoint_magic);
-    const Config config{reader.integer(), reader.integer(), reader.integer(),
-                        reader.integer(), reader.integer(), reader.integer()};
+    const auto version = read_header(reader, checkpoint_magic);
+    Config config{reader.integer(), reader.integer(), reader.integer(),
+                  reader.integer(), reader.integer(), reader.integer()};
+    if (version == extended_version) {
+        const auto positions = reader.integer();
+        if (positions > static_cast<uint32_t>(PositionEncoding::Rotary)) {
+            throw std::runtime_error("Unknown position encoding");
+        }
+        config.positions = static_cast<PositionEncoding>(positions);
+    }
     const auto options = read_options(reader);
     State state;
     state.step = reader.integer<uint64_t>();
@@ -461,6 +497,9 @@ uint64_t base_fingerprint(const Model& base) {
     for (const auto value : config_fields(base.config())) {
         add(value);
     }
+    if (base.config().positions != PositionEncoding::Absolute) {
+        add(static_cast<uint32_t>(base.config().positions));
+    }
     for (const float value : base.state().weights) {
         add(float_bits(value));
     }
@@ -470,26 +509,34 @@ uint64_t base_fingerprint(const Model& base) {
 LoadedAdapter read_adapter(const std::string& path, const Model& base, size_t budget) {
     auto file = require_file(path);
     Reader reader{file.get()};
-    read_header(reader, adapter_magic);
+    const auto version = read_header(reader, adapter_magic);
     const auto fingerprint = reader.integer<uint64_t>();
-    const auto rank = reader.integer();
-    const auto alpha = reader.floating();
-    const auto target = reader.integer();
-    const auto layer = reader.integer();
-    if (target >= disk_targets.size()) {
-        throw std::runtime_error("Unknown adapter target");
+    if (fingerprint != base_fingerprint(base)) {
+        throw std::runtime_error("Adapter file belongs to different base weights or architecture");
     }
-    const AdapterConfig config{rank, alpha, disk_targets[target], layer};
+    const auto target_count = version == extended_version ? reader.integer() : 1;
+    if (target_count == 0 || target_count > 4 * base.config().layers + 1) {
+        throw std::runtime_error("Invalid adapter target count");
+    }
+    std::vector<AdapterConfig> configs;
+    configs.reserve(target_count);
+    for (uint32_t index = 0; index < target_count; ++index) {
+        const auto rank = reader.integer();
+        const auto alpha = reader.floating();
+        const auto target = reader.integer();
+        const auto layer = reader.integer();
+        if (target >= disk_targets.size()) {
+            throw std::runtime_error("Unknown adapter target");
+        }
+        configs.push_back({rank, alpha, disk_targets[target], layer});
+    }
     const auto options = read_options(reader);
     State state;
     state.step = reader.integer<uint64_t>();
     const auto cursor = read_cursor(reader);
-    read_tensors(reader, state, Adapter::parameter_count(base.config(), config),
-                 Adapter::required_bytes(base.config(), config), budget);
-    if (fingerprint != base_fingerprint(base)) {
-        throw std::runtime_error("Adapter file belongs to different base weights or architecture");
-    }
-    return {Adapter(base, config, std::move(state), budget), options, cursor};
+    read_tensors(reader, state, Adapter::parameter_count(base.config(), configs),
+                 Adapter::required_bytes(base.config(), configs), budget);
+    return {Adapter::multi(base, std::move(configs), std::move(state), budget), options, cursor};
 }
 
 #ifdef __SWITCH__
@@ -532,11 +579,16 @@ void save_checkpoint(const std::string& path, const Model& model, const Options&
 #endif
     validate_options(options);
     validate_cursor(cursor);
+    check_storage(path, model.state());
     TemporaryFile temporary(path);
     Writer writer{temporary.file.get()};
-    write_header(writer, checkpoint_magic);
+    const bool extended = model.config().positions != PositionEncoding::Absolute;
+    write_header(writer, checkpoint_magic, extended ? extended_version : original_version);
     for (const auto value : config_fields(model.config())) {
         writer.integer(value);
+    }
+    if (extended) {
+        writer.integer(static_cast<uint32_t>(model.config().positions));
     }
     write_training_state(writer, options, cursor, model.state());
     temporary.publish(path);
@@ -554,15 +606,23 @@ void save_adapter(const std::string& path, const Adapter& adapter, const Options
 #endif
     validate_options(options);
     validate_cursor(cursor);
+    check_storage(path, adapter.state());
     TemporaryFile temporary(path);
     Writer writer{temporary.file.get()};
-    write_header(writer, adapter_magic);
+    const auto& configs = adapter.configs();
+    const bool extended = configs.size() != 1 ||
+                          adapter.base_model().config().positions != PositionEncoding::Absolute;
+    write_header(writer, adapter_magic, extended ? extended_version : original_version);
     writer.integer(base_fingerprint(adapter.base_model()));
-    const auto& config = adapter.adapter_config();
-    writer.integer(config.rank);
-    writer.floating(config.alpha);
-    writer.integer(adapter_target_id(config));
-    writer.integer(config.layer);
+    if (extended) {
+        writer.integer(static_cast<uint32_t>(configs.size()));
+    }
+    for (const auto& config : configs) {
+        writer.integer(config.rank);
+        writer.floating(config.alpha);
+        writer.integer(adapter_target_id(config));
+        writer.integer(config.layer);
+    }
     write_training_state(writer, options, cursor, adapter.state());
     temporary.publish(path);
 }

@@ -1,0 +1,45 @@
+name: Host and Switch builds
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/host --parallel 2
+      - run: ctest --test-dir build/host --output-on-failure
+
+  switch:
+    runs-on: ubuntu-24.04
+    container: devkitpro/devkita64:20260219
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITA64: /opt/devkitpro/devkitA64
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install missing Switch packages
+        run: dkp-pacman --noconfirm --needed -S deko3d uam
+      - name: Cross-compile ARM64 and DKSH
+        run: |
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH"
+          make -C switch -j2
+          aarch64-none-elf-readelf -h switch/build/SwitchTrainNX.elf | grep 'Machine:.*AArch64'
+          python3 tools/verify_nro.py switch/SwitchTrainNX.nro
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SwitchTrainNX
+          path: switch/SwitchTrainNX.nro
+          if-no-files-found: error

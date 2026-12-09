@@ -1,4 +1,5 @@
 #include "st/deko.hpp"
+#include "st/compute_layout.hpp"
 
 #include "../tests/deko_parity.hpp"
 
@@ -14,12 +15,8 @@ namespace {
 
 constexpr std::uint32_t allocation_bytes = 4 * 1024 * 1024;
 constexpr std::uint32_t command_bytes = 0x10000;
-constexpr std::uint32_t buffer_alignment = DK_UNIFORM_BUF_ALIGNMENT;
+static_assert(linear_alignment == DK_UNIFORM_BUF_ALIGNMENT);
 constexpr std::uint32_t data_flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
-
-std::uint32_t align_buffer(std::uint32_t bytes) {
-    return (bytes + buffer_alignment - 1) & ~(buffer_alignment - 1);
-}
 
 struct ShaderHeader {
     std::array<char, 4> magic;
@@ -77,52 +74,79 @@ class DekoLinear final : public LinearBackend {
 
     bool forward(const float* x, const float* w, float* y, std::size_t rows, std::size_t input,
                  std::size_t output) override {
-        return gemm(x, w, y, rows, output, input, 0);
+        const auto layout = linear_staging(rows, input, output, false, allocation_bytes);
+        if (!layout || queue_.isInErrorState()) {
+            return false;
+        }
+        upload(layout->input, x);
+        upload(layout->weights, w);
+        begin();
+        dispatch(0, {u32(rows), u32(output), u32(input), 0}, layout->input, layout->weights,
+                 layout->output);
+        if (!submit()) {
+            return false;
+        }
+        download(layout->output, y);
+        return true;
     }
 
     bool backward(const float* x, const float* w, const float* dy, float* dx, float* dw,
                   std::size_t rows, std::size_t input, std::size_t output) override {
-        return gemm(dy, w, dx, rows, input, output, 2) && gemm(x, dy, dw, input, output, rows, 1);
+        const auto layout = linear_staging(rows, input, output, true, allocation_bytes);
+        if (!layout || queue_.isInErrorState()) {
+            return false;
+        }
+        upload(layout->input, x);
+        upload(layout->weights, w);
+        upload(layout->output, dy);
+        begin();
+        dispatch(0, {u32(rows), u32(input), u32(output), 2}, layout->output, layout->weights,
+                 layout->grad_input);
+        dispatch(linear_alignment, {u32(input), u32(output), u32(rows), 1}, layout->input,
+                 layout->output, layout->grad_weights);
+        if (!submit()) {
+            return false;
+        }
+        download(layout->grad_input, dx);
+        download(layout->grad_weights, dw);
+        return true;
     }
 
   private:
-    bool gemm(const float* left, const float* right, float* result, std::size_t rows,
-              std::size_t columns, std::size_t inner, std::uint32_t transpose) {
-        if (queue_.isInErrorState() || rows == 0 || columns == 0 || inner == 0 || rows > 4096 ||
-            columns > 4096 || inner > 4096)
-            return false;
-        const auto left_bytes = static_cast<std::uint32_t>(rows * inner * sizeof(float));
-        const auto right_bytes = static_cast<std::uint32_t>(inner * columns * sizeof(float));
-        const auto result_bytes = static_cast<std::uint32_t>(rows * columns * sizeof(float));
-        const std::uint32_t left_offset = buffer_alignment;
-        const std::uint32_t right_offset = left_offset + align_buffer(left_bytes);
-        const std::uint32_t result_offset = right_offset + align_buffer(right_bytes);
-        if (result_offset + result_bytes > allocation_bytes)
-            return false;
+    static std::uint32_t u32(std::size_t value) { return static_cast<std::uint32_t>(value); }
 
-        const Dispatch params{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns),
-                              static_cast<std::uint32_t>(inner), transpose};
-        auto* cpu = static_cast<std::uint8_t*>(data_.getCpuAddr());
-        const auto gpu = data_.getGpuAddr();
-        std::memcpy(cpu, &params, sizeof(params));
-        std::memcpy(cpu + left_offset, left, left_bytes);
-        std::memcpy(cpu + right_offset, right, right_bytes);
+    std::uint8_t* cpu() { return static_cast<std::uint8_t*>(data_.getCpuAddr()); }
 
+    void upload(LinearBuffer buffer, const float* source) {
+        std::memcpy(cpu() + buffer.offset, source, buffer.size);
+    }
+
+    void download(LinearBuffer buffer, float* destination) {
+        std::memcpy(destination, cpu() + buffer.offset, buffer.size);
+    }
+
+    void begin() {
         commands_.clear();
         commands_.addMemory(command_memory_, 0, command_bytes);
         commands_.barrier(DkBarrier_None, DkInvalidateFlags_Shader);
         commands_.bindShaders(DkStageFlag_Compute, {&shader_});
-        commands_.bindUniformBuffer(DkStage_Compute, 0, gpu, buffer_alignment);
-        commands_.bindStorageBuffer(DkStage_Compute, 0, gpu + left_offset, left_bytes);
-        commands_.bindStorageBuffer(DkStage_Compute, 1, gpu + right_offset, right_bytes);
-        commands_.bindStorageBuffer(DkStage_Compute, 2, gpu + result_offset, result_bytes);
+    }
+
+    void dispatch(std::uint32_t uniform, const Dispatch& params, LinearBuffer left,
+                  LinearBuffer right, LinearBuffer result) {
+        const auto gpu = data_.getGpuAddr();
+        std::memcpy(cpu() + uniform, &params, sizeof(params));
+        commands_.bindUniformBuffer(DkStage_Compute, 0, gpu + uniform, linear_alignment);
+        commands_.bindStorageBuffer(DkStage_Compute, 0, gpu + left.offset, left.size);
+        commands_.bindStorageBuffer(DkStage_Compute, 1, gpu + right.offset, right.size);
+        commands_.bindStorageBuffer(DkStage_Compute, 2, gpu + result.offset, result.size);
         commands_.dispatchCompute((params.columns + 7) / 8, (params.rows + 7) / 8, 1);
+    }
+
+    bool submit() {
         queue_.submitCommands(commands_.finishList());
         queue_.waitIdle();
-        if (queue_.isInErrorState())
-            return false;
-        std::memcpy(result, cpu + result_offset, result_bytes);
-        return true;
+        return !queue_.isInErrorState();
     }
 
     dk::UniqueDevice device_;
