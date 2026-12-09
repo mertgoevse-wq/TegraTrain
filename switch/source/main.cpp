@@ -120,7 +120,8 @@ void ensure_storage() {
 void log_training_error(std::string_view message) {
     (void)mkdir(kHome, 0777);
     (void)mkdir("sdmc:/switch/SwitchTrainNX/logs", 0777);
-    std::ofstream log("sdmc:/switch/SwitchTrainNX/logs/training.log", std::ios::binary | std::ios::app);
+    std::ofstream log("sdmc:/switch/SwitchTrainNX/logs/training.log",
+                      std::ios::binary | std::ios::app);
     const std::time_t now = std::time(nullptr);
     char stamp[32]{};
     if (std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S ", std::localtime(&now)) == 0) {
@@ -135,8 +136,9 @@ Data demo() {
         train += "The blue train rolls at dawn. The night train returns at dusk.\n";
         train += "The blue train carries letters. The night train carries lanterns.\n";
     }
-    std::string validation = "The blue train rolls by the river. The night train returns to the station.\n"
-                             "The blue train carries passengers. The night train carries supplies.\n";
+    std::string validation =
+        "The blue train rolls by the river. The night train returns to the station.\n"
+        "The blue train carries passengers. The night train carries supplies.\n";
     return {st::Dataset::from_text(std::move(train), std::move(validation)), {}, {}, {}};
 }
 
@@ -1001,8 +1003,8 @@ class Studio {
         modal_title_ = tr("Training projects", "Trainingsprojekte");
         modal_text_ = tr("Current project: ", "Aktuelles Projekt: ") + project_ + "\n";
         if (saved_projects_.empty()) {
-            modal_text_ +=
-                tr("No saved projects yet. Create one below.", "Noch keine Projekte. Unten anlegen.");
+            modal_text_ += tr("No saved projects yet. Create one below.",
+                              "Noch keine Projekte. Unten anlegen.");
         } else {
             const auto first = (project_selection_ / 8) * 8;
             for (auto index = first; index < std::min(saved_projects_.size(), first + 8); ++index) {
@@ -1010,11 +1012,12 @@ class Studio {
                 modal_text_ += saved_projects_[index] + '\n';
             }
         }
-        modal_text_ += std::string(tr("New project: name, data, model and training goal.",
-                                     "Neues Projekt: Name, Datensatz, Modell und Trainingsziel.")) +
-                       "\n" +
-                       std::string(tr("Continue weights: choose a new corpus with a fresh optimizer.",
-                                      "Gewichte fortsetzen: Neuer Datensatz und frischer Optimizer."));
+        modal_text_ +=
+            std::string(tr("New project: name, data, model and training goal.",
+                           "Neues Projekt: Name, Datensatz, Modell und Trainingsziel.")) +
+            "\n" +
+            std::string(tr("Continue weights: choose a new corpus with a fresh optimizer.",
+                           "Gewichte fortsetzen: Neuer Datensatz und frischer Optimizer."));
         dialog_ = Dialog::Projects;
     }
 
@@ -1022,7 +1025,9 @@ class Studio {
         if (continued && (!model_ || adapter_ || model_->state().step == 0)) {
             throw std::runtime_error("Train or load a base model and exit LoRA first");
         }
-        const auto name = input(tr("New project name (letters, digits, - or _)", "Projektname (Buchstaben, Ziffern, - oder _)"), "", 32);
+        const auto name = input(tr("New project name (letters, digits, - or _)",
+                                   "Projektname (Buchstaben, Ziffern, - oder _)"),
+                                "", 32);
         if (!name) {
             return;
         }
@@ -1543,24 +1548,30 @@ class Studio {
         case Dialog::Message:
             return tr("Press [A] to close.", "[A] druecken, um zu schliessen.");
         case Dialog::Models:
-            return tr("[A] Custom model  [X] Quick model  [Y] Position RoPE/absolute  [B] Close",
-                      "[A] Eigenes Modell  [X] Quick-Modell  [Y] Position RoPE/absolut  [B] Schliessen");
+            return tr(
+                "[A] Custom model  [X] Quick model  [Y] Position RoPE/absolute  [B] Close",
+                "[A] Eigenes Modell  [X] Quick-Modell  [Y] Position RoPE/absolut  [B] Schliessen");
         case Dialog::Settings:
             return tr("[A] Training goal  [X] Expert values  [Y] Sampling  [B] Close",
                       "[A] Trainingsziel  [X] Expertenwerte  [Y] Sampling  [B] Schliessen");
         case Dialog::Generation:
             return generation_running_
                        ? tr("Generating... press [B] to cancel.", "Generiert... [B] bricht ab.")
-                       : tr("[A] Generate  [X] Generate with comparison  [Y] Chat mode  [R] Export  [B] Close",
-                            "[A] Generieren  [X] Mit Vergleich generieren  [Y] Chat-Modus  [R] Exportieren  [B] Schliessen");
+                       : tr("[A] Generate  [X] Generate with comparison  [Y] Chat mode  [R] Export "
+                            " [B] Close",
+                            "[A] Generieren  [X] Mit Vergleich generieren  [Y] Chat-Modus  [R] "
+                            "Exportieren  [B] Schliessen");
         case Dialog::Projects:
-            return tr("[Up]/[Down] choose  [A] Open  [X] New project  [Y] Continue weights  [B] Close",
-                      "[Hoch]/[Runter] waehlen  [A] Oeffnen  [X] Neues Projekt  [Y] Gewichte fortsetzen  [B] Schliessen");
+            return tr(
+                "[Up]/[Down] choose  [A] Open  [X] New project  [Y] Continue weights  [B] Close",
+                "[Hoch]/[Runter] waehlen  [A] Oeffnen  [X] Neues Projekt  [Y] Gewichte fortsetzen  "
+                "[B] Schliessen");
         case Dialog::Recovery:
             return tr("[A] Resume  [B] Skip", "[A] Fortsetzen  [B] Ueberspringen");
         case Dialog::Datasets:
-            return tr("[Up]/[Down] choose  [A] Open  [X] Advanced  [Y] Details  [B] Close",
-                      "[Hoch]/[Runter] waehlen  [A] Oeffnen  [X] Erweitert  [Y] Details  [B] Schliessen");
+            return tr(
+                "[Up]/[Down] choose  [A] Open  [X] Advanced  [Y] Details  [B] Close",
+                "[Hoch]/[Runter] waehlen  [A] Oeffnen  [X] Erweitert  [Y] Details  [B] Schliessen");
         case Dialog::Diagnostics:
             return tr("[A] Self-test  [X] Device report  [Y] Benchmarks  [B] Close",
                       "[A] Selbsttest  [X] Geraetebericht  [Y] Benchmarks  [B] Schliessen");
@@ -1590,24 +1601,28 @@ class Studio {
         }
         if (dialog_ == Dialog::Datasets && !dataset_files_.empty()) {
             if ((buttons & HidNpadButton_Up) != 0) {
-                dataset_index_ = dataset_index_ == 0 ? dataset_files_.size() - 1 : dataset_index_ - 1;
+                dataset_index_ =
+                    dataset_index_ == 0 ? dataset_files_.size() - 1 : dataset_index_ - 1;
                 show_datasets(false);
                 return;
             }
             if ((buttons & HidNpadButton_Down) != 0) {
-                dataset_index_ = dataset_index_ + 1 == dataset_files_.size() ? 0 : dataset_index_ + 1;
+                dataset_index_ =
+                    dataset_index_ + 1 == dataset_files_.size() ? 0 : dataset_index_ + 1;
                 show_datasets(false);
                 return;
             }
         }
         if (dialog_ == Dialog::Projects && !saved_projects_.empty()) {
             if ((buttons & HidNpadButton_Up) != 0) {
-                project_selection_ = project_selection_ == 0 ? saved_projects_.size() - 1 : project_selection_ - 1;
+                project_selection_ =
+                    project_selection_ == 0 ? saved_projects_.size() - 1 : project_selection_ - 1;
                 show_projects();
                 return;
             }
             if ((buttons & HidNpadButton_Down) != 0) {
-                project_selection_ = project_selection_ + 1 == saved_projects_.size() ? 0 : project_selection_ + 1;
+                project_selection_ =
+                    project_selection_ + 1 == saved_projects_.size() ? 0 : project_selection_ + 1;
                 show_projects();
                 return;
             }
@@ -1730,9 +1745,9 @@ class Studio {
         running_ = false;
         const auto summary = run_device_benchmarks(gpu_.get());
         modal_title_ = tr("Device benchmarks", "Geraete-Benchmarks");
-        modal_text_ =
-            summary + "\n" + tr("Results are stored in benchmarks/ on the SD card.",
-                                "Ergebnisse liegen unter benchmarks/ auf der SD-Karte.");
+        modal_text_ = summary + "\n" +
+                      tr("Results are stored in benchmarks/ on the SD card.",
+                         "Ergebnisse liegen unter benchmarks/ auf der SD-Karte.");
         dialog_ = Dialog::Diagnostics;
     }
 
@@ -1775,10 +1790,11 @@ class Studio {
                     return std::make_pair(-1, -1);
                 }
                 const auto clamped = std::min(loss, range + low);
-                const int px = 68 + static_cast<int>(684 * (step - origin) / std::max<std::uint64_t>(window, 1));
-                const int py = 404 - static_cast<int>(
-                                          180 * (clamped - low) / range);
-                return std::make_pair(std::min(std::max(px, 68), 752), std::min(std::max(py, 225), 404));
+                const int px = 68 + static_cast<int>(684 * (step - origin) /
+                                                     std::max<std::uint64_t>(window, 1));
+                const int py = 404 - static_cast<int>(180 * (clamped - low) / range);
+                return std::make_pair(std::min(std::max(px, 68), 752),
+                                      std::min(std::max(py, 225), 404));
             };
             const auto& validation = session().validation_history;
             for (std::size_t i = 0; i < validation.size(); ++i) {

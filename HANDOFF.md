@@ -1,6 +1,18 @@
 # SwitchTrain NX handoff
 
-Work stopped at the user's request. This commit preserves an in-progress 0.2.0 development snapshot. The last packaged and structurally verified release is 0.1.0 at `e5593cb`.
+Work resumed and the 0.2.0 integration is complete. The last packaged and structurally verified release is 0.1.0 at `e5593cb`; the 0.2.0 snapshot now builds clean and all host suites pass.
+
+## Resolved resume steps
+
+1. ~~Reconcile the `TrainingMemory` API~~ — resolved; host build and Switch build compile under `-Werror`.
+2. ~~Run the entire host suite~~ — resolved; 11 CTest suites and 13 Python tests pass, including the new `tools/byte_bpe.py` implementation.
+3. ~~Finish the Diagnostics and Adapters dialog actions in `switch/source/main.cpp`~~ — resolved; all dialogs handle input, `write_device_diagnostics` and `run_device_benchmarks` are reachable from the Diagnostics dialog ([X]/[Y]).
+4. ~~Record each item in the 100-point list against verified behavior~~ — resolved in [docs/100_POINTS_STATUS.md](docs/100_POINTS_STATUS.md).
+
+## Remaining work
+
+- **Physical Switch V1 run** for items 1–7 and related device gates: boot from hbmenu in Applet and Application Mode, full CPU save/resume cycle, GPU parity, benchmark CSVs, suspend/resume, and a long-duration session. The built-in self-test, diagnostics report and benchmark tools produce the evidence on the SD card (`logs/diagnostics.txt`, `benchmarks/`).
+- **Open research items** listed in [docs/100_POINTS_STATUS.md](docs/100_POINTS_STATUS.md): GPU attention/RMSNorm kernels, batched GEMM, thread pool, FP16 evaluation, GPT-2/GGUF/PEFT interchange, networking features, dynamic context packing, dataset mixtures, and checkpoint retention.
 
 ## Scope and artifacts
 

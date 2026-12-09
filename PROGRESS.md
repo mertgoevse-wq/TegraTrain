@@ -1,6 +1,13 @@
 # Progress
 
-## Paused 0.2.0 work
+## 2026-12-10 · 0.2.0 integration resumed
+
+- Resumed the paused 0.2.0 snapshot and completed the remaining Switch application integration: all ten studio dialogs now have input handling, hints and state; `write_device_diagnostics` and `run_device_benchmarks` are wired into the Diagnostics dialog; language and UI preferences persist on change; the validation curve is drawn over the training curve (list items 10, 16, 20). The full NRO cross-builds under `-Werror` and passes the release structure checks.
+- Implemented the tests-first byte BPE tokenizer (`tools/byte_bpe.py`) with deterministic merges, boundary-safe training, CLI commands without overwrite, and Hugging Face reference parity (list item 64).
+- Recorded every item of the 100-point list against verified behavior in [docs/100_POINTS_STATUS.md](docs/100_POINTS_STATUS.md): 54 done, 8 implemented but awaiting the console, 16 partial, 22 open research items.
+- All 11 CTest suites and 13 Python tests pass; `scripts/build-release.sh --build-only` is green end to end.
+
+## Paused 0.2.0 work (resolved)
 
 The currently committed development snapshot is paused at the user's request. See [HANDOFF.md](HANDOFF.md) for the latest verification, build issue, repository paths and resume order. The earlier 0.1.0 release remains the packaged baseline.
 
