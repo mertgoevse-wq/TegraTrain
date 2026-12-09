@@ -919,18 +919,9 @@ struct GenerationSession::Impl {
         const auto rows = std::min(history.size(), static_cast<Index>(config.context));
         const Tokens window(history.end() - static_cast<Tokens::difference_type>(rows),
                             history.end());
-        auto tape =
-            run_forward(config, layout, model->weights, window, rows, {backend, &projections});
+        auto tape = run_forward(config, layout, model->weights, window, rows,
+                                {backend, &projections}, TapeMode::Inference, &cache);
         check_logits(tape.logits);
-        cache.resize(config.layers);
-        const Index d = config.width;
-        for (Index layer = 0; layer < config.layers; ++layer) {
-            cache[layer].resize(config.context * (2 * d));
-            for (Index r = 0; r < rows; ++r) {
-                std::copy_n(tape.layers[layer].qkv.data() + r * 3 * d + d, 2 * d,
-                            cache[layer].data() + r * 2 * d);
-            }
-        }
         length = rows;
         return {tape.logits.end() - config.vocab, tape.logits.end()};
     }
@@ -1079,16 +1070,21 @@ std::size_t Model::parameter_count(const Config& c) {
     return static_cast<Index>(n);
 }
 
-std::size_t Model::required_bytes(const Config& c) {
+std::size_t Model::required_bytes(const Config& c, TrainingMemory memory) {
     const std::uint64_t n = parameter_count(c);
     const std::uint64_t d = c.width;
     const std::uint64_t s = c.context;
     const std::uint64_t layer_cache = s * (10 * d + 2ULL * c.hidden + c.heads * s);
+    // Standard keeps every layer cache. Recompute keeps one layer input per layer and
+    // rebuilds a single full layer cache during backpropagation.
+    const std::uint64_t tape_layers = memory == TrainingMemory::Standard
+                                          ? c.layers * layer_cache
+                                          : layer_cache + c.layers * s * d;
     // Include weights and moments, two reusable gradient buffers, the
     // forward tape, backward scratch, per-layer allocation overhead and space for
     // bounded generation tokens.
     const std::uint64_t floats =
-        5 * n + c.layers * layer_cache + s * (16 * d + 4ULL * c.hidden + c.vocab + 1) + c.vocab;
+        5 * n + tape_layers + s * (16 * d + 4ULL * c.hidden + c.vocab + 1) + c.vocab;
     const std::uint64_t sampler_bytes = c.vocab * (sizeof(std::uint32_t) + sizeof(double) + 1);
     const std::uint64_t bytes = floats * sizeof(float) + sampler_bytes + 32 * 1024 + 512 * c.layers;
     if (bytes > std::numeric_limits<Index>::max()) {
@@ -1097,8 +1093,9 @@ std::size_t Model::required_bytes(const Config& c) {
     return static_cast<Index>(bytes);
 }
 
-Model::Model(Config config, std::uint32_t seed, std::size_t budget) : config_(config) {
-    check_budget(config_, budget);
+Model::Model(Config config, std::uint32_t seed, std::size_t budget, TrainingMemory memory)
+    : config_(config), memory_(memory) {
+    check_budget(config_, budget, memory_);
     const Layout layout(config_);
     state_ = {Buffer(layout.size), Buffer(layout.size), Buffer(layout.size), 0};
     initialize(state_.weights.data(), layout.size, config_.width, seed);
@@ -1109,8 +1106,9 @@ Model::Model(Config config, std::uint32_t seed, std::size_t budget) : config_(co
     std::fill_n(state_.weights.data() + layout.norm, config_.width, 1.0F);
 }
 
-Model::Model(Config config, State state, std::size_t budget) : config_(config) {
-    check_budget(config_, budget);
+Model::Model(Config config, State state, std::size_t budget, TrainingMemory memory)
+    : config_(config), memory_(memory) {
+    check_budget(config_, budget, memory_);
     restore(std::move(state));
 }
 
@@ -1161,7 +1159,7 @@ float Model::train_sequences(const Tokens* sequences, Index count, const Mask* m
                                     Buffer& grad, TrainingMetrics& metrics) {
                                     return step_gradients(config_, layout, state_.weights, tokens,
                                                           mask, supervised, &grad, backend_,
-                                                          metrics);
+                                                          memory_, metrics);
                                 });
 }
 
@@ -1251,7 +1249,7 @@ Adapter Adapter::multi(const Model& base, std::vector<AdapterConfig> configs, St
 
 Model Adapter::merged(std::size_t budget) const {
     const auto& config = base_->config();
-    check_budget(config, budget);
+    check_budget(config, budget, TrainingMemory::Standard);
     const auto& w = base_->state().weights;
     State combined{w, Buffer(w.size()), Buffer(w.size()), 0};
     visit_adapters(config, configs_,
@@ -1308,7 +1306,8 @@ float Adapter::train_sequences(const Tokens* sequences, Index count, const Mask*
             TrainingMetrics& metrics) {
             const auto projections = adapt_projections(c, configs_, w, state_.weights, &grad);
             return step_gradients(c, layout, w, tokens, mask, supervised, nullptr,
-                                  {base_->backend_, &projections}, metrics);
+                                  {base_->backend_, &projections}, base_->training_memory(),
+                                  metrics);
         });
 }
 
