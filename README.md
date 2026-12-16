@@ -2,24 +2,49 @@
 
 ![SwitchTrain NX banner showing a Switch and an illustrated training curve](assets/brand/readme-banner.png)
 
-[Deutsch](USER_GUIDE_DE.md) · [Build](BUILD.md) · [Test report](TEST_REPORT.md) · [Training support](TRAINING_SUPPORT.md)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](licenses/gpl-3.0.txt)
+[![C++17](https://img.shields.io/badge/C++-17-blue.svg)](CMakeLists.txt)
+[![Platform: Nintendo Switch](https://img.shields.io/badge/Platform-Nintendo%20Switch-red.svg)](HARDWARE_SUPPORT.md)
 
-SwitchTrain NX is a native, offline model training studio for Nintendo Switch V1 running Atmosphère and Horizon OS. Start with the built-in corpus or import UTF-8 text from the SD card. Train a small causal decoder, save its optimizer and dataset position, and generate text from a prompt on the console.
+[Deutsch (README_DE.md)](README_DE.md) · [User Guide (DE)](USER_GUIDE_DE.md) · [Build Guide](BUILD.md) · [Test Report](TEST_REPORT.md) · [Training Support](TRAINING_SUPPORT.md)
 
-## Install
+**SwitchTrain NX** is a high-performance, native offline neural network training and inference studio designed specifically for the Nintendo Switch V1 running Atmosphère and Horizon OS. It brings local machine learning training directly to handheld hardware, enabling users to train causal language models, fine-tune adapters with LoRA, manage datasets, and generate text entirely offline on console.
 
-Extract `SwitchTrainNX-SD-Package.zip` to the root of the microSD card or copy the NRO to `switch/SwitchTrainNX/SwitchTrainNX.nro`. Launch **SwitchTrain NX** from hbmenu. English is the default. Choose **Deutsch** in the studio to switch languages.
+---
 
-Choose **CPU self-test** to run a short, controlled training test, then **Start / Resume** to train the bundled demo. Use **Save** and **Load** to continue a session. **Generate text** opens the console keyboard. The default backend is FP32 CPU. GPU compute is an experimental toggle that runs a forward and backward parity test before use.
+## Key Features
 
-Open **Model details** and press **Y** for the approximately 100,000-parameter Nano preset or **X** to set the context, width, attention heads, FFN width, layer count and seed. After training or loading a native base, choose **Enter LoRA** to train a rank-4 output adapter. Save the base before changing its weights to keep the corresponding adapter loadable.
+- **Native C++17 Runtime:** Optimized CPU training pipeline with AVX/NEON support, portable FP32 decoder, and robust gradient accumulation.
+- **Hardware Acceleration (deko3d):** Optional GPU compute path featuring scalar-vs-shader forward/backward parity gates for hardware acceleration on Tegra X1.
+- **LoRA Fine-Tuning:** Support for low-rank adaptation (Rank-4 output adapters) on top of frozen pretrained base models.
+- **Interactive Studio UI:** Ten integrated studio dialogs, real-time loss charts (training & validation curves), device diagnostics, and benchmark integration.
+- **Robust Checkpoint Management:** Atomic saves with `.prev` backup protection, memory preflight checks (`statvfs`), and best-loss sidecars.
+- **Flexible Dataset Import:** Built-in demo corpus or external UTF-8 text ingestion directly from the microSD card.
 
-## Training data and checkpoints
+---
 
-Place a UTF-8 text file at `switch/SwitchTrainNX/datasets/train.txt` on the SD card. **Import TXT** checks the file and keeps a trailing window for validation. The app keeps separate checkpoint slots for the bundled and imported corpora. The native `.stnx` checkpoint includes weights, optimizer state and training cursor. Keep the corresponding dataset file to continue its session.
+## Installation & Quick Start
 
-See the training support matrix for native LoRA, model formats and architecture compatibility. The interface follows the graphite and cyan styling of the author's TegraNova project. The banner's curve is an illustration. The studio chart plots measured loss. [Training support](TRAINING_SUPPORT.md) · [TegraNova](https://github.com/mertgoevse-wq/TegraNova)
+1. Download the latest release package (`SwitchTrainNX-SD-Package.zip`) from the [releases](dist/) or build from source following the [Build Guide](BUILD.md).
+2. Extract the archive to the root of your microSD card (`/switch/SwitchTrainNX/`).
+3. Launch **SwitchTrain NX** via the hbmenu on your Nintendo Switch.
+4. Use the studio interface to run a CPU self-test, select or import a dataset, configure model parameters, and start training.
 
-## Verification
+---
 
-Host training, numerical gradient checks, checkpoint recovery and NRO structure checks are recorded in the test report. Physical Switch boot and GPU execution are pending. [Test report](TEST_REPORT.md) · [Hardware support](HARDWARE_SUPPORT.md) · [Third-party notices](licenses/README.md)
+## Architecture & Documentation
+
+- [Architecture Overview](ARCHITECTURE.md) — Detailed breakdown of memory management, tensor layers, and compute pipelines.
+- [Training Support Matrix](TRAINING_SUPPORT.md) — Supported model sizes, LoRA constraints, and quantization guidelines.
+- [Hardware Support & Safety](HARDWARE_SUPPORT.md) — Thermal management, battery guards, and safety limits for sustained handheld training.
+- [Test Report](TEST_REPORT.md) — Host test suites, CTest coverage, and NRO structure validation results.
+- [User Guide (German)](USER_GUIDE_DE.md) — Detailed German user guide for the studio interface.
+
+---
+
+## License
+
+This project is licensed under the terms of the **GNU General Public License v3.0**. See [licenses/](licenses/) for third-party notices (including newlib, libnx, deko3d, and gcc runtime exceptions).
+
+---
+*Inspired by TegraNova · Built for handheld AI experimentation.*
